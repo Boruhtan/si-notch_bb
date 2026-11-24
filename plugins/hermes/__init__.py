@@ -156,14 +156,22 @@ def _stored_chat_navigation(session_id: object) -> dict[str, str]:
         # The profile ledger identifies the UI that owns the chat even when
         # the backend was started from a terminal such as Rex.
         with closing(_open_native_database()) as database:
-            row = database.execute("SELECT source FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone()
+            try:
+                row = database.execute("SELECT source, created_source FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            except sqlite3.OperationalError as error:
+                if str(error) != "no such column: created_source":
+                    raise
+                row = database.execute("SELECT source, NULL FROM sessions WHERE id = ?", (session_id,)).fetchone()
     except (OSError, ValueError, sqlite3.Error):
         return {}
     if row is None:
         return {}
     navigation = {}
     link = _chat_link(session_id)
-    if row[0] in {"desktop", "gui"}:
+    source, created_source = row
+    # Current Hermes stores the owner's chat as local and keeps the original
+    # surface separately. Older stores put the surface in source directly.
+    if (created_source if source == "local" else source) in {"desktop", "gui"}:
         navigation["terminal_bundle_id"] = "com.nousresearch.hermes"
         if re.fullmatch(r"local-[0-9a-f]{64}", session_id):
             link = "hermes://open/" + session_id

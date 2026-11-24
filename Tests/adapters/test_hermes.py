@@ -144,22 +144,23 @@ class HermesPluginTests(unittest.TestCase):
 
     def test_desktop_approval_uses_the_stored_source_and_canonical_chat_id(self):
         database = Path(self.spool.name) / "state.db"
-        desktop, tui, missing = ("local-" + c * 64 for c in "abc")
+        desktop, tui, missing, current_desktop = ("local-" + c * 64 for c in "abcd")
         old_desktop = "legacy-chat"
         with closing(sqlite3.connect(database)) as state, state:
-            state.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT)")
-            state.executemany("INSERT INTO sessions VALUES (?, ?)",
-                              [(desktop, "gui"), (tui, "tui"), (old_desktop, "desktop")])
+            state.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, created_source TEXT)")
+            state.executemany("INSERT INTO sessions VALUES (?, ?, ?)",
+                              [(desktop, "gui", None), (tui, "local", "tui"), (old_desktop, "desktop", None),
+                               (current_desktop, "local", "desktop")])
         events = []
         with mock.patch.object(plugin, "_native_database", return_value=database), \
              mock.patch.object(plugin, "_send", side_effect=lambda event: events.append(event) or True):
-            for native_id in (desktop, tui, missing, old_desktop):
+            for native_id in (desktop, tui, missing, old_desktop, current_desktop):
                 plugin.on_human_input_request(session_id=native_id, kind="approval", platform="desktop")
         approvals = [event for event in events if event["event"] == "approval.request"]
         self.assertEqual([event.get("target_url") for event in approvals],
-                         ["hermes://open/" + desktop, None, None, None])
+                         ["hermes://open/" + desktop, None, None, None, "hermes://open/" + current_desktop])
         self.assertEqual([event.get("terminal_bundle_id") for event in approvals],
-                         ["com.nousresearch.hermes", None, None, "com.nousresearch.hermes"])
+                         ["com.nousresearch.hermes", None, None, "com.nousresearch.hermes", "com.nousresearch.hermes"])
 
     def test_failed_chat_destination_survives_disconnected_delivery(self):
         database = Path(self.spool.name) / "state.db"
