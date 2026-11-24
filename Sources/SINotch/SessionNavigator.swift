@@ -123,13 +123,16 @@ final class SessionNavigator: SessionNavigating {
         }
         let workspace = NSWorkspace.shared
         guard let bundle = destination.applicationBundleID else { completion(false); return }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+        let existing = running.first(where: \.isActive) ?? running.first
         // Activate the originating app; avoid spawning another terminal window.
-        if case .application = destination,
-           let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first {
-            completion(running.activate(options: []))
+        if case .application = destination, let existing {
+            completion(existing.activate(options: []))
             return
         }
-        guard let applicationURL = workspace.urlForApplication(withBundleIdentifier: bundle) else {
+        // A locally built copy may be running even when Launch Services
+        // prefers a different copy of the same bundle.
+        guard let applicationURL = existing?.bundleURL ?? workspace.urlForApplication(withBundleIdentifier: bundle) else {
             completion(false)
             return
         }
