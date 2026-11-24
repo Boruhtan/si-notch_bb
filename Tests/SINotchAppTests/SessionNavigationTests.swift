@@ -184,6 +184,20 @@ final class SessionNavigationTests: XCTestCase {
         XCTAssertNil(SessionDestination.resolve(session(bundle: "bad app;command")))
     }
 
+    func testHermesDesktopFallbackOverridesAStaleRexHostClaim() {
+        var chat = AgentSession(id: "task", provider: "hermes")
+        chat.terminalBundleID = HermesChatRoute.bundleID
+        let app = SessionDestination.application(HermesChatRoute.bundleID)
+        XCTAssertEqual(SessionDestination.resolve(chat, hostBundleID: RexTerminal.bundleID), app)
+        let action = SessionNavigationAction.open(app)
+        XCTAssertEqual(action.titleKey, "session.navigation.openHermesDesktop")
+        XCTAssertEqual(action.noticeKey, "session.navigation.exactUnavailable")
+
+        chat.terminalBundleID = RexTerminal.bundleID
+        XCTAssertEqual(SessionDestination.resolve(chat, hostBundleID: RexTerminal.bundleID),
+                       .application(RexTerminal.bundleID))
+    }
+
     func testUntrustedCommandAndMalformedRoutesAreNotOpened() {
         for url in ["https://example.com", "file:///tmp/example", "vscode://publisher.extension/action",
                     "vscode://file/tmp/x?command=run", "cursor://command/run", "zed://file/tmp/x#run",

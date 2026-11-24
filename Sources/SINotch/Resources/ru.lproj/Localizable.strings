@@ -749,6 +749,7 @@
 "attention.remoteHost" = "Удалённый хост";
 "session.navigation.openSession" = "Открыть сессию";
 "session.navigation.openHermesChat" = "Открыть чат Hermes";
+"session.navigation.openHermesDesktop" = "Открыть Hermes Desktop";
 "session.navigation.openPiSession" = "Открыть сессию Pi";
 "session.navigation.openChatInTerminal" = "Открыть чат Hermes в Терминале";
 "session.navigation.openChatSSH" = "Открыть чат Hermes по SSH";

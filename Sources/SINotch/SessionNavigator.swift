@@ -21,6 +21,9 @@ enum SessionDestination: Equatable {
     }
 
     static func ordinary(_ session: AgentSession, hostBundleID: String? = nil) -> SessionDestination? {
+        if session.provider == "hermes", session.terminalBundleID == HermesChatRoute.bundleID {
+            return .application(HermesChatRoute.bundleID)
+        }
         if let raw = session.targetURL, let destination = navigationLink(raw) { return destination }
         guard let bundle = hostBundleID ?? session.terminalBundleID, validBundleID(bundle) else { return nil }
         return .application(bundle)
@@ -73,6 +76,8 @@ enum SessionNavigationAction: Equatable {
             return "session.navigation.openPiSession"
         case .hermesTerminal(let target):
             return target.remote == nil ? "session.navigation.openChatInTerminal" : "session.navigation.openChatSSH"
+        case .application(HermesChatRoute.bundleID):
+            return "session.navigation.openHermesDesktop"
         case .application:
             return "session.navigation.openApplication"
         }

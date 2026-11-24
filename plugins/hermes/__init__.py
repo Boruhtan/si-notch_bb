@@ -149,17 +149,27 @@ def _chat_link(stored_id: object) -> str | None:
     return None
 
 
-def _stored_chat_link(session_id: object) -> str | None:
-    if (link := _chat_link(session_id)) is None:
-        return None
+def _stored_chat_navigation(session_id: object) -> dict[str, str]:
+    if not isinstance(session_id, str) or not 0 < len(session_id) <= 128:
+        return {}
     try:
-        # Hooks may carry ephemeral runtime identities. Only a row in this
-        # observer's own profile is a verified Desktop/CLI navigation target.
+        # The profile ledger identifies the UI that owns the chat even when
+        # the backend was started from a terminal such as Rex.
         with closing(_open_native_database()) as database:
-            row = database.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone()
-        return link if row is not None else None
+            row = database.execute("SELECT source FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone()
     except (OSError, ValueError, sqlite3.Error):
-        return None
+        return {}
+    if row is None:
+        return {}
+    navigation = {}
+    link = _chat_link(session_id)
+    if row[0] in {"desktop", "gui"}:
+        navigation["terminal_bundle_id"] = "com.nousresearch.hermes"
+        if re.fullmatch(r"local-[0-9a-f]{64}", session_id):
+            link = "hermes://open/" + session_id
+    if link:
+        navigation["target_url"] = link
+    return navigation
 
 
 def _session_text(value: object, *, prompt: bool = False) -> str | None:
@@ -393,7 +403,7 @@ def _queue_lifecycle(payload: dict) -> bool:
     _remember_activity(payload, terminal=True)
     # Preserve a verified chat destination on failure and omit task/tool text.
     keep = {"event", "session_id", "provider", "id", "timestamp", "connection_id", "connection_name",
-            "turn_id", "target_url"}
+            "turn_id", "target_url", "terminal_bundle_id"}
     value = {key: data for key, data in payload.items() if key in keep}
     try:
         with _LIFECYCLE_LOCK:
@@ -680,8 +690,7 @@ def _emit(kind: str, session_id: object, *, tool_name: object = None,
     if safe_id := _opaque_id(attention_request_id, "input-"):
         payload["attention_request_id"] = safe_id
     if kind in {"approval.request", "agent.failed"} or (kind == "agent.waiting" and safe_id):
-        if link := _stored_chat_link(session_id):
-            payload["target_url"] = link
+        payload.update(_stored_chat_navigation(session_id))
     if message:
         payload["message"] = message
     if first_prompt:

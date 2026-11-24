@@ -1240,6 +1240,7 @@ final class AppModel: ObservableObject {
         if isDefault, NSWorkspace.shared.urlForApplication(withBundleIdentifier: HermesChatRoute.bundleID) != nil {
             return .link(chat.url, bundleID: HermesChatRoute.bundleID)
         }
+        guard session.terminalBundleID != HermesChatRoute.bundleID else { return nil }
         let home = profile?.home ?? localProfileRegistry.root
         guard let target = HermesSessionTarget(chat: chat, profile: isDefault ? "default" : home.lastPathComponent,
                                                home: home.path) else { return nil }

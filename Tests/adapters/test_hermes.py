@@ -116,8 +116,8 @@ class HermesPluginTests(unittest.TestCase):
         stored = "20261120_192305_b0a149"
         wrong_profile = "20261120_192306_e072e5"
         with closing(sqlite3.connect(database)) as state, state:
-            state.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY)")
-            state.executemany("INSERT INTO sessions VALUES (?)", [(stored,), ("latest",), ("../settings",)])
+            state.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT)")
+            state.executemany("INSERT INTO sessions VALUES (?, 'tui')", [(stored,), ("latest",), ("../settings",)])
         events = []
         with mock.patch.object(plugin, "_native_database", return_value=database), \
              mock.patch.object(plugin, "_settings", return_value={"instanceId": "profile"}), \
@@ -142,12 +142,31 @@ class HermesPluginTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", json.dumps(events))
         self.assertNotIn("hermes://mcp/install", json.dumps(events))
 
+    def test_desktop_approval_uses_the_stored_source_and_canonical_chat_id(self):
+        database = Path(self.spool.name) / "state.db"
+        desktop, tui, missing = ("local-" + c * 64 for c in "abc")
+        old_desktop = "legacy-chat"
+        with closing(sqlite3.connect(database)) as state, state:
+            state.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT)")
+            state.executemany("INSERT INTO sessions VALUES (?, ?)",
+                              [(desktop, "gui"), (tui, "tui"), (old_desktop, "desktop")])
+        events = []
+        with mock.patch.object(plugin, "_native_database", return_value=database), \
+             mock.patch.object(plugin, "_send", side_effect=lambda event: events.append(event) or True):
+            for native_id in (desktop, tui, missing, old_desktop):
+                plugin.on_human_input_request(session_id=native_id, kind="approval", platform="desktop")
+        approvals = [event for event in events if event["event"] == "approval.request"]
+        self.assertEqual([event.get("target_url") for event in approvals],
+                         ["hermes://open/" + desktop, None, None, None])
+        self.assertEqual([event.get("terminal_bundle_id") for event in approvals],
+                         ["com.nousresearch.hermes", None, None, "com.nousresearch.hermes"])
+
     def test_failed_chat_destination_survives_disconnected_delivery(self):
         database = Path(self.spool.name) / "state.db"
         stored = "20261120_192305_b0a149"
         with closing(sqlite3.connect(database)) as state, state:
-            state.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY)")
-            state.execute("INSERT INTO sessions VALUES (?)", (stored,))
+            state.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT)")
+            state.execute("INSERT INTO sessions VALUES (?, 'tui')", (stored,))
         with mock.patch.object(plugin, "_native_database", return_value=database), \
              mock.patch.object(plugin, "_send", return_value=False):
             plugin.on_session_end(session_id=stored, failed=True)

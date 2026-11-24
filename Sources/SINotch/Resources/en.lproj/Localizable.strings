@@ -749,6 +749,7 @@
 "attention.remoteHost" = "Remote host";
 "session.navigation.openSession" = "Open session";
 "session.navigation.openHermesChat" = "Open Hermes chat";
+"session.navigation.openHermesDesktop" = "Open Hermes Desktop";
 "session.navigation.openPiSession" = "Open Pi session";
 "session.navigation.openChatInTerminal" = "Open Hermes chat in Terminal";
 "session.navigation.openChatSSH" = "Open Hermes chat over SSH";
