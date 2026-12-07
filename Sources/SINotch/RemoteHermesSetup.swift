@@ -64,6 +64,10 @@ enum RemoteSetupError: LocalizedError {
     }
 }
 
+enum RemoteSocketRecovery: String, Decodable {
+    case absent, preserved, busy
+}
+
 /// A finite SSH operation, separate from the long-lived event tunnel.
 struct RemoteHermesSetupClient {
     private struct Response<T: Decodable>: Decodable {
@@ -97,7 +101,8 @@ struct RemoteHermesSetupClient {
         try await request(connection, operation: "inspect")
     }
 
-    func recoverSocket(_ command: RemoteSSHCommand, pythonPath: String) async throws {
+    func recoverSocket(_ command: RemoteSSHCommand, pythonPath: String) async throws -> RemoteSocketRecovery {
+        struct Result: Decodable { let state: RemoteSocketRecovery }
         guard let resources,
               let source = try? String(contentsOf: resources.appendingPathComponent("remote-socket-recovery.py"), encoding: .utf8) else {
             throw RemoteSetupError.missingResources
@@ -105,8 +110,9 @@ struct RemoteHermesSetupClient {
         let arguments = try Self.arguments(host: command.host, pythonPath: pythonPath, source: source)
         let input = try JSONSerialization.data(withJSONObject: ["socket_path": command.remoteSocketPath])
         let output = try await execute(arguments: arguments, input: input, deadline: min(timeout, 15))
-        guard let response = try? JSONSerialization.jsonObject(with: output) as? [String: Any],
-              response["ok"] as? Bool == true else { throw RemoteSetupError.invalidResponse }
+        guard let response = try? JSONDecoder().decode(Response<Result>.self, from: output),
+              response.ok, let result = response.data else { throw RemoteSetupError.invalidResponse }
+        return result.state
     }
 
     func preview(_ connection: RemoteSSHConnection, snapshot: String,

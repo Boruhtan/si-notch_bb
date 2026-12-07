@@ -179,14 +179,24 @@ final class RemoteConnectionTests: XCTestCase {
 
     @MainActor
     func testRejectedForwardRecoversOnceAndReconnects() async throws {
-        try await assertForwardRecovery(recoveryFails: false)
+        try await assertForwardRecovery()
     }
 
     @MainActor
     func testSocketRecoveryRetriesAfterTransientSSHFailures() async throws {
         for failure in [RemoteSetupError.timedOut, .remote("ssh: connect to host fixture: Operation timed out")] {
-            try await assertForwardRecovery(recoveryFails: false, transientRecoveryFailure: failure)
+            try await assertForwardRecovery([.failure(failure)])
         }
+    }
+
+    @MainActor
+    func testBusyOrReplacedSocketKeepsRecoveringUntilForwardIsConfirmed() async throws {
+        try await assertForwardRecovery([.success(.busy), .success(.busy), .success(.preserved)])
+    }
+
+    @MainActor
+    func testRepeatedForwardRejectionWithNoSocketNeedsAttention() async throws {
+        try await assertForwardRecovery([.success(.absent), .success(.absent)], expected: .failed(.connectionFailed(255)))
     }
 
     @MainActor
@@ -225,11 +235,12 @@ final class RemoteConnectionTests: XCTestCase {
 
     @MainActor
     func testUnsafeSocketStopsRecoveryWithoutFurtherRetries() async throws {
-        try await assertForwardRecovery(recoveryFails: true)
+        try await assertForwardRecovery([.failure(.invalidResponse)], expected: .failed(.socketRecoveryFailed))
     }
 
     @MainActor
-    private func assertForwardRecovery(recoveryFails: Bool, transientRecoveryFailure: RemoteSetupError? = nil) async throws {
+    private func assertForwardRecovery(_ replies: [Result<RemoteSocketRecovery, RemoteSetupError>] = [],
+                                       expected: RemoteConnectionState = .connected) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -252,24 +263,23 @@ final class RemoteConnectionTests: XCTestCase {
                 XCTAssertEqual(command.remoteSocketPath, remote)
                 XCTAssertEqual(python, "/custom/python")
                 recoveries += 1
-                if recoveryFails { throw RemoteSetupError.invalidResponse }
-                if recoveries == 1, let transientRecoveryFailure { throw transientRecoveryFailure }
+                if recoveries <= replies.count { return try replies[recoveries - 1].get() }
                 try Data().write(to: marker)
+                return .preserved
             })
         defer { controller.disconnect() }
         controller.host = "fixture"
         controller.remoteSocketPath = remote
         controller.pythonPath = "/custom/python"
         controller.connect(localSocketPath: local)
-        let expected: RemoteConnectionState = recoveryFails ? .failed(.socketRecoveryFailed) : .connected
         let deadline = ProcessInfo.processInfo.systemUptime + 3
         while ProcessInfo.processInfo.systemUptime < deadline, controller.state != expected {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertEqual(controller.state, expected)
-        let expectedRecoveries = transientRecoveryFailure == nil ? 1 : 2
+        let expectedRecoveries = replies.count + (expected == .connected ? 1 : 0)
         XCTAssertEqual(recoveries, expectedRecoveries)
-        if !recoveryFails {
+        if expected == .connected {
             controller.disconnect()
             try FileManager.default.removeItem(at: marker)
             controller.connect(localSocketPath: local)
@@ -279,6 +289,9 @@ final class RemoteConnectionTests: XCTestCase {
             }
             XCTAssertEqual(controller.state, .connected)
             XCTAssertEqual(recoveries, expectedRecoveries + 1)
+        } else {
+            try await Task.sleep(for: .milliseconds(80))
+            XCTAssertEqual(recoveries, expectedRecoveries)
         }
     }
 

@@ -129,7 +129,7 @@ final class RemoteConnectionController: ObservableObject {
     private let sshExecutable: URL
     private let socketAvailable: (String) -> Bool
     private let retryDelays: [TimeInterval]
-    private let recoverSocket: (RemoteSSHCommand, String) async throws -> Void
+    private let recoverSocket: (RemoteSSHCommand, String) async throws -> RemoteSocketRecovery
     private var process: Process?
     private var command: RemoteSSHCommand?
     private var generation: UInt64 = 0
@@ -140,7 +140,7 @@ final class RemoteConnectionController: ObservableObject {
     private var recoveryTask: Task<Void, Never>?
     private var forwardRejected = false
     private var terminalFailure: RemoteConnectionFailure?
-    private var recoveryAttempted = false
+    private var socketWasAbsent = false
     private var errorPipe: Pipe?
     private var lifetimePipe: Pipe?
     private var diagnosticLine = Data()
@@ -148,7 +148,7 @@ final class RemoteConnectionController: ObservableObject {
 
     init(defaults: UserDefaults? = .standard, sshExecutable: URL = URL(fileURLWithPath: "/usr/bin/ssh"),
          retryDelays: [TimeInterval] = [1, 2, 4, 8, 15, 30], socketAvailable: @escaping (String) -> Bool = RemoteConnectionController.isSocketAvailable,
-         recoverSocket: @escaping (RemoteSSHCommand, String) async throws -> Void = {
+         recoverSocket: @escaping (RemoteSSHCommand, String) async throws -> RemoteSocketRecovery = {
              try await RemoteHermesSetupClient(timeout: 15).recoverSocket($0, pythonPath: $1)
          }) {
         self.defaults = defaults
@@ -184,7 +184,7 @@ final class RemoteConnectionController: ObservableObject {
         readyTask?.cancel(); readyTask = nil
         diagnosticTask?.cancel(); diagnosticTask = nil
         recoveryTask?.cancel(); recoveryTask = nil
-        recoveryAttempted = false
+        socketWasAbsent = false
         try? lifetimePipe?.fileHandleForWriting.close()
         lifetimePipe = nil
         errorPipe?.fileHandleForReading.readabilityHandler = nil
@@ -269,7 +269,7 @@ final class RemoteConnectionController: ObservableObject {
                         readyTask?.cancel(); readyTask = nil
                         state = .connected
                         attempt = 0
-                        recoveryAttempted = false
+                        socketWasAbsent = false
                     } else if RemoteSSHForwardConfirmation.rejects(line, remoteSocketPath: command.remoteSocketPath,
                                                                   localSocketPath: command.localSocketPath) {
                         forwardRejected = true
@@ -303,45 +303,46 @@ final class RemoteConnectionController: ObservableObject {
             state = .failed(terminalFailure)
             return
         }
-        if child.terminationStatus == 255, forwardRejected, !recoveryAttempted, let command {
-            recoveryAttempted = true
+        let status = child.terminationStatus
+        if status == 255, forwardRejected, let command {
             state = .retrying
             let python = pythonPath
             recoveryTask = Task { [weak self] in
                 guard let self else { return }
                 do {
-                    try await self.recoverSocket(command, python)
+                    let result = try await self.recoverSocket(command, python)
                     guard !Task.isCancelled, self.generation == token else { return }
-                    self.launch()
+                    // A forward rejected twice with no socket to recover needs
+                    // attention (for example, forwarding is disabled on sshd).
+                    if result == .absent, self.socketWasAbsent {
+                        self.state = .failed(.connectionFailed(status))
+                    } else {
+                        self.socketWasAbsent = result == .absent
+                        self.scheduleRetry(status: status, token: token)
+                    }
                 } catch {
                     guard !Task.isCancelled, self.generation == token else { return }
-                    // The recovery SSH call can lose the network too. Only a
-                    // completed safety check may stop socket recovery permanently.
-                    if let failure = error as? RemoteSetupError {
-                        switch failure {
-                        case .timedOut:
-                            self.recoveryAttempted = false
-                            self.scheduleRetry(status: child.terminationStatus, token: token)
-                            return
-                        case .remote(let diagnostic):
-                            if let terminal = RemoteSSHForwardConfirmation.terminalFailure(diagnostic) {
-                                self.state = .failed(terminal)
-                            } else if RemoteSSHForwardConfirmation.isTransientFailure(diagnostic) {
-                                self.recoveryAttempted = false
-                                self.scheduleRetry(status: child.terminationStatus, token: token)
-                            } else {
-                                self.state = .failed(.socketRecoveryFailed)
-                            }
-                            return
-                        default: break
+                    self.socketWasAbsent = false
+                    switch error as? RemoteSetupError {
+                    case .timedOut:
+                        self.scheduleRetry(status: status, token: token)
+                    case .remote(let diagnostic):
+                        if let failure = RemoteSSHForwardConfirmation.terminalFailure(diagnostic) {
+                            self.state = .failed(failure)
+                        } else if RemoteSSHForwardConfirmation.isTransientFailure(diagnostic) {
+                            self.scheduleRetry(status: status, token: token)
+                        } else {
+                            self.state = .failed(.socketRecoveryFailed)
                         }
+                    default:
+                        self.state = .failed(.socketRecoveryFailed)
                     }
-                    self.state = .failed(.socketRecoveryFailed)
                 }
             }
             return
         }
-        scheduleRetry(status: child.terminationStatus, token: token)
+        socketWasAbsent = false
+        scheduleRetry(status: status, token: token)
     }
 
     private func scheduleRetry(status: Int32, token: UInt64) {

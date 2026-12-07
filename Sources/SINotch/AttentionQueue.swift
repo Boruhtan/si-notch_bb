@@ -50,6 +50,13 @@ struct AttentionSSHItem: Identifiable {
     let id: UUID
     let name: String
     let state: RemoteConnectionState
+
+    init?(id: UUID, name: String, state: RemoteConnectionState) {
+        guard case .failed = state else { return nil }
+        self.id = id
+        self.name = name
+        self.state = state
+    }
 }
 
 struct RexAttentionItem: Identifiable, Equatable, Sendable {

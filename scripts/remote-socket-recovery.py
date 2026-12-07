@@ -40,19 +40,32 @@ def recover(value):
             client.connect(str(path))
         except ConnectionRefusedError:
             pass
+        except (FileNotFoundError, BlockingIOError, socket.timeout):
+            return {"state": "busy"}
         else:
-            raise ValueError("Socket is active; disconnect its existing connection first")
+            return {"state": "busy"}
     lsof = shutil.which("lsof")
     if lsof is None:
         raise ValueError("lsof is required to verify socket ownership")
-    holders = subprocess.run([lsof, "-nP", "-Fpfnt", "--", str(path)], capture_output=True, timeout=5)
+    try:
+        holders = subprocess.run([lsof, "-nP", "-Fpfnt", "--", str(path)], capture_output=True, timeout=5)
+    except subprocess.TimeoutExpired:
+        return {"state": "busy"}
+    if holders.returncode == 0 and holders.stdout.strip() and not holders.stderr.strip():
+        return {"state": "busy"}
     if holders.returncode != 1 or holders.stdout.strip() or holders.stderr.strip():
-        raise ValueError("Socket may be held by another process")
-    current = path.lstat()
-    if (before.st_dev, before.st_ino, before.st_mtime_ns) != (current.st_dev, current.st_ino, current.st_mtime_ns):
-        raise ValueError("Socket changed during inspection")
+        raise ValueError("Unable to verify that the socket is unused")
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return {"state": "busy"}
+    if (before.st_dev, before.st_ino, before.st_ctime_ns) != (current.st_dev, current.st_ino, current.st_ctime_ns):
+        return {"state": "busy"}
     backup = path.with_name(path.name + ".stale-" + uuid.uuid4().hex)
-    path.rename(backup)
+    try:
+        path.rename(backup)
+    except FileNotFoundError:
+        return {"state": "busy"}
     return {"state": "preserved", "backup": str(backup)}
 
 

@@ -1,8 +1,10 @@
 import importlib.util
+import json
 import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -46,14 +48,12 @@ class RemoteSocketRecoveryTests(unittest.TestCase):
     def test_listening_socket_is_untouched(self):
         with self.bind(listen=True):
             inode = self.path.stat().st_ino
-            with self.assertRaisesRegex(ValueError, "active"):
-                recovery.recover(str(self.path))
+            self.assertEqual(recovery.recover(str(self.path)), {"state": "busy"})
             self.assertEqual(self.path.stat().st_ino, inode)
 
     def test_bound_non_listening_socket_is_not_moved(self):
         with self.bind():
-            with self.assertRaisesRegex(ValueError, "held"):
-                recovery.recover(str(self.path))
+            self.assertEqual(recovery.recover(str(self.path)), {"state": "busy"})
             self.assertTrue(self.path.exists())
 
     def test_unsafe_paths_and_permissions_are_untouched(self):
@@ -84,6 +84,17 @@ class RemoteSocketRecoveryTests(unittest.TestCase):
             self.bind().close()
             return subprocess.CompletedProcess(args[0], 1, b"", b"")
         with patch.object(recovery.subprocess, "run", side_effect=replace_socket):
-            with self.assertRaisesRegex(ValueError, "changed"):
-                recovery.recover(str(self.path))
+            self.assertEqual(recovery.recover(str(self.path)), {"state": "busy"})
         self.assertTrue(self.path.exists())
+
+    def test_helper_reports_busy_until_holder_releases_socket(self):
+        def run():
+            result = subprocess.run([sys.executable, str(SOURCE)], input=json.dumps({"socket_path": str(self.path)}),
+                                    capture_output=True, text=True, timeout=10, check=True)
+            return json.loads(result.stdout)
+
+        with self.bind(listen=True):
+            self.assertEqual(run(), {"ok": True, "data": {"state": "busy"}})
+            self.assertTrue(self.path.exists())
+        self.assertEqual(run()["data"]["state"], "preserved")
+        self.assertFalse(self.path.exists())

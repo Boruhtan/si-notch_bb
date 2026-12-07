@@ -219,9 +219,13 @@ final class AttentionQueueTests: XCTestCase {
         XCTAssertEqual(model.agentGroupCounts[.remote(connector)], AgentGroupCounts(working: 1))
     }
 
-    func testScopedQueueIncludesOnlyItsOwnSSHError() {
-        let failed = AttentionSSHItem(id: UUID(), name: "Pupsik", state: .failed(.authenticationFailed))
-        let other = AttentionSSHItem(id: UUID(), name: "Other", state: .retrying)
+    func testScopedQueueIncludesOnlySSHFailuresThatNeedAttention() throws {
+        let id = UUID()
+        for state in [RemoteConnectionState.disconnected, .connecting, .retrying, .connected] {
+            XCTAssertNil(AttentionSSHItem(id: id, name: "Pupsik", state: state))
+        }
+        let failed = try XCTUnwrap(AttentionSSHItem(id: id, name: "Pupsik", state: .failed(.authenticationFailed)))
+        let other = try XCTUnwrap(AttentionSSHItem(id: UUID(), name: "Other", state: .failed(.socketRecoveryFailed)))
         let queue = AttentionQueue(requests: [], errors: [], ssh: [failed, other])
         XCTAssertEqual(queue.filtered(to: .remote(failed.id)).ssh.map(\.id), [failed.id])
         XCTAssertTrue(queue.filtered(to: .localHermes).ssh.isEmpty)

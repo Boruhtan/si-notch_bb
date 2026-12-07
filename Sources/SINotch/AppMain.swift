@@ -368,11 +368,7 @@ final class AppModel: ObservableObject {
             if timing != nil { requests.append(item) } else { errors.append(item) }
         }
         let ssh = remoteConnections.connections.compactMap { connection -> AttentionSSHItem? in
-            let state = remoteConnections.state(connection.id)
-            switch state {
-            case .retrying, .failed: return AttentionSSHItem(id: connection.id, name: connection.displayName, state: state)
-            default: return nil
-            }
+            AttentionSSHItem(id: connection.id, name: connection.displayName, state: remoteConnections.state(connection.id))
         }
         return AttentionQueue(requests: AttentionSessionItem.prioritized(requests, at: now), errors: errors, ssh: ssh,
                               rex: rexAttentionRows)
