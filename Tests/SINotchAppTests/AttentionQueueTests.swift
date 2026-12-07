@@ -95,6 +95,32 @@ final class AttentionQueueTests: XCTestCase {
     }
 
     @MainActor
+    func testCronsKeepsItsTabWhileAttentionHasAnOpenRequest() throws {
+        let model = makeModel()
+        defer { model.shutdown() }
+
+        send(model, "agent.waiting", session: "question", request: "pending-question")
+        model.selectAttention()
+        model.selectTab(.crons)
+        XCTAssertEqual(model.tab, .crons)
+        XCTAssertFalse(model.showingAttention)
+        XCTAssertEqual(model.attentionQueue.waitingCount, 1)
+        XCTAssertFalse(model.handlePanelKey(36, characters: nil))
+
+        var reply = Data()
+        model.receive(model.json(["command": "status", "protocol_version": 1])) { reply = $0 }
+        let status = try XCTUnwrap(JSONSerialization.jsonObject(with: reply) as? [String: Any])
+        XCTAssertEqual(status["tab"] as? String, "crons")
+        XCTAssertEqual(status["visible_session_count"] as? Int, 0)
+
+        model.selectAttention()
+        XCTAssertTrue(model.showingAttention)
+        model.selectTab(.sessions)
+        XCTAssertFalse(model.showingAttention)
+        XCTAssertEqual(model.activeFilter, "Все")
+    }
+
+    @MainActor
     func testFailedConnectorContributesOneRowAndDeliberateDisconnectClearsIt() throws {
         let model = makeModel()
         let directory = URL(fileURLWithPath: "/private/tmp/sn-attn-" + UUID().uuidString.prefix(8))

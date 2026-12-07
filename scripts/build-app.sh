@@ -31,7 +31,7 @@ cp scripts/adapters/*.js scripts/adapters/package.json "$app/Contents/Resources/
 cp scripts/adapters/zed-acp.py "$app/Contents/Resources/adapters/"
 if [[ -d plugins/hermes ]]; then
   mkdir -p "$app/Contents/Resources/adapters/hermes-si-notch"
-  cp plugins/hermes/__init__.py plugins/hermes/plugin.yaml plugins/hermes/relay.py plugins/hermes/configure.py "$app/Contents/Resources/adapters/hermes-si-notch/"
+  cp plugins/hermes/__init__.py plugins/hermes/plugin.yaml plugins/hermes/relay.py plugins/hermes/configure.py plugins/hermes/schedule_catalog.py "$app/Contents/Resources/adapters/hermes-si-notch/"
 fi
 if [[ -f scripts/adapters/codex-hook.py ]]; then cp scripts/adapters/codex-hook.py "$app/Contents/Resources/adapters/"; fi
 if [[ -f scripts/adapters/harness-hook.py ]]; then cp scripts/adapters/harness-hook.py "$app/Contents/Resources/adapters/"; fi

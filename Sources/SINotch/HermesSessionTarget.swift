@@ -71,7 +71,7 @@ struct HermesSessionTarget: Equatable {
             guard var args = try? RemoteHermesSetupClient.arguments(host: remote.host, pythonPath: remote.python,
                                                                     source: Self.resumeSource) else { return nil }
             args[0] = "-tt"
-            args.insert(contentsOf: ["-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no", "-o", "RemoteCommand=none"], at: 1)
+            args.insert(contentsOf: ["-o", "PermitLocalCommand=no", "-o", "RemoteCommand=none"], at: 1)
             args[args.count - 1] += " " + resumeArguments(cli: remote.cli).map(SessionTerminal.quote).joined(separator: " ")
             return .init(program: "/usr/bin/ssh", arguments: args)
         }

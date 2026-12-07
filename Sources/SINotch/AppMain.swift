@@ -59,8 +59,13 @@ final class AppModel: ObservableObject {
     @Published var search = "" {
         didSet { if oldValue != search { sessionQueryChanged() } }
     }
+    @Published private(set) var tab: IslandTab = .sessions
+    let cronCatalog = CronCatalog()
     @Published private(set) var attentionGroup: AgentGroupID?
-    @Published var showAgents = false
+    var showAgents: Bool {
+        get { tab == .agents }
+        set { tab = newValue ? .agents : .sessions }
+    }
     @Published private var collapsedConnectors: Set<UUID> = []
     @Published private(set) var localHermesGroupExpanded = true
     @Published var installedApplicationHosts = AgentHostApplication.installed()
@@ -244,6 +249,7 @@ final class AppModel: ObservableObject {
                                         profilesPerGroup: profileGroups.map(\.count), detailRowsPerGroup: detailRows)
     }
     var desiredPanelHeight: CGFloat {
+        if tab == .crons { return headerHeight + agentsSectionHeight + 320 }
         if showAgents {
             return agentPanelContent.height(columns: agentPanelColumns)
         }
@@ -280,8 +286,12 @@ final class AppModel: ObservableObject {
     }
 
     func selectAgents(_ value: Bool) {
-        showAgents = value
-        if !value && activeFilter == "Внимание" { activeFilter = "Все" }
+        selectTab(value ? .agents : .sessions)
+    }
+
+    func selectTab(_ value: IslandTab) {
+        tab = value
+        if value == .sessions && activeFilter == "Внимание" { activeFilter = "Все" }
         setExpanded(true, preferAttention: false)
         onLayout?()
     }
@@ -333,7 +343,7 @@ final class AppModel: ObservableObject {
         onLayout?()
     }
     var showingHistory: Bool { activeFilter == "history.title" }
-    var showingAttention: Bool { !showAgents && activeFilter == "Внимание" }
+    var showingAttention: Bool { tab == .sessions && activeFilter == "Внимание" }
 
     func measureSessionCards(_ values: [String: CGFloat]) {
         let valid = values.filter { store.sessions[$0.key] != nil && $0.value.isFinite && (30...10000).contains($0.value) }
@@ -612,7 +622,7 @@ final class AppModel: ObservableObject {
             if showingAttention {
                 let queue = visibleAttentionQueue
                 visibleCount = queue.requests.count + queue.errors.count + queue.rex.count
-            } else { visibleCount = showAgents ? 0 : filtered.count }
+            } else { visibleCount = tab == .sessions ? filtered.count : 0 }
             reply(json(["ok": true, "protocol_version": 1, "received_count": receivedCount,
                         "paused": paused, "session_count": sessions.count,
                         "updates_disabled": ForkUpdatePolicy.disabled(),
@@ -626,7 +636,7 @@ final class AppModel: ObservableObject {
                         "visible_session_count": visibleCount,
                         "attention_group": (showingAttention ? attentionGroup?.key : nil) as Any? ?? NSNull(),
                         "rex_attention": rexAttentionRows.map { ["block_id": $0.block.block, "state": $0.state.rawValue] },
-                        "active_filter": activeFilter, "tab": showAgents ? "agents" : showingAttention ? "attention" : "sessions",
+                        "active_filter": activeFilter, "tab": showingAttention ? "attention" : tab.rawValue,
                         "agents": agents.map { ["id": $0.id, "provider": $0.provider, "name": $0.name, "state": $0.state.rawValue,
                             "activity": $0.activity.rawValue, "active_task_count": $0.activeTaskCount,
                             "remote": $0.connectorID != nil || connectionReceipts[$0.id]?.origin.isRemote == true,
@@ -657,6 +667,20 @@ final class AppModel: ObservableObject {
             guard let connectionOrigin = connectionOrigin(for: event, from: origin) else {
                 reply(json(["ok": false, "error": "connection_origin_conflict"])); return
             }
+            let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            let waitingForReply = raw["await_response"] as? Bool == true
+            if event.provider == "codex", !waitingForReply, raw["codex_hook_transcriptless"] as? Bool == true {
+                // Internal memory turns send a prompt hook but Codex excludes
+                // them from user Stop hooks and does not persist a rollout.
+                if event.kind == .working, CodexServiceSessionFilter.isMemoryRequest(event.firstPrompt) {
+                    event.isInternalSession = true
+                } else if event.kind != .working, store.sessions[event.sessionID] == nil {
+                    // A hook without a prompt or rollout cannot establish
+                    // whether a new session is a user task or internal work.
+                    reply(json(["ok": true, "disposition": "ignoredUnknown"]))
+                    return
+                }
+            }
             // Tool hooks continue during asynchronous questions. Only the
             // authoritative Desktop stream may resolve a displayed request.
             if event.provider == "codex", let request = codexInteractions[event.sessionID]?.first,
@@ -673,8 +697,6 @@ final class AppModel: ObservableObject {
             if event.provider.lowercased() == "pi", event.id?.hasPrefix("pi-file:") != true {
                 piObserver?.markHookObserved(sessionID: event.sessionID)
             }
-            let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
-            let waitingForReply = raw["await_response"] as? Bool == true
             // Observers can identify a request without owning a response channel.
             // Such requests still reveal the common fallback, never action buttons.
             if !waitingForReply, event.id?.hasPrefix("interaction-submitted:") != true,
@@ -1308,7 +1330,7 @@ final class AppModel: ObservableObject {
         onLayout?()
     }
     func moveSelection(_ delta: Int) {
-        guard !showAgents, !showingHistory else { return }
+        guard tab == .sessions, !showingHistory else { return }
         let items = visibleSessionSelection
         guard !items.isEmpty else { return }
         let index = selectedID.flatMap { id in items.firstIndex { $0.id == id } } ?? (delta > 0 ? -1 : items.count)
@@ -1319,7 +1341,7 @@ final class AppModel: ObservableObject {
     func handlePanelKey(_ keyCode: UInt16, characters: String?) -> Bool {
         guard expanded else { return false }
         if keyCode == 53 { setExpanded(false); return true }
-        guard !showAgents, !showingHistory else { return false }
+        guard tab == .sessions, !showingHistory else { return false }
         let items = visibleSessionSelection
         switch keyCode {
         case 125, 126:
@@ -1372,6 +1394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var panelKeyMonitor: Any?
     var observers: [NSObjectProtocol] = []
     private var frameAnimation: IslandWindowAnimator?
+    private let fullScreenSpaceProbe = FullscreenSpaceProbe()
     // Populated only by the development QA exporter; no production logging.
     var onAnimationFrame: ((IslandWindowAnimator.FrameTiming) -> Void)?
     private var targetPanelFrame: NSRect?
@@ -1450,7 +1473,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }, panel: { [weak self] in self?.panel },
             onVisibilityChange: { [weak self] in self?.applyIslandVisibility($0) },
             onAutoDismiss: { [weak model] in model?.setExpanded(false, origin: .automatic) },
-            fullScreen: { [weak self] in FullScreenDetector.isFullScreen(on: self?.selectedScreen()) },
+            fullScreen: { [weak self] in self?.fullScreenWindowLevel() != nil },
             onFullScreenChange: { [weak self] in self?.fullScreenChanged($0) })
         model.presentationPolicy?.start()
         model.start()
@@ -1462,7 +1485,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                   event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return event }
             return self.model.handlePanelKey(event.keyCode, characters: event.charactersIgnoringModifiers) ? nil : event
         }
-        observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in self?.layout(allowAnimation: false) } })
+        observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in
+            self?.fullScreenSpaceProbe.reset()
+            self?.layout(allowAnimation: false)
+            self?.model.presentationPolicy?.refresh()
+        } })
         for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
             observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.layout(allowAnimation: false) }
@@ -1472,6 +1499,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Task { @MainActor in self?.layout(allowAnimation: false) }
         })
         observers.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in
+            if self?.model.defaults.bool(forKey: "hideInFullScreen") == false { self?.fullScreenSpaceProbe.reset() }
             self?.model.reconcileFilters(); self?.model.refreshCodexObserver(); self?.layout(); self?.rebuildMenu(); self?.installMainMenu(); self?.installShortcut()
             self?.settingsWindow?.title = L10n.tr("si-notch · Настройки")
         } })
@@ -1481,7 +1509,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.openIntegrations?()
         }
     }
-    func applicationWillTerminate(_ notification: Notification) { frameAnimation?.stop(); model.presentationPolicy?.stop(); model.shutdown(); if let panelKeyMonitor { NSEvent.removeMonitor(panelKeyMonitor) }; if let hotKey { UnregisterEventHotKey(hotKey) }; if let eventHandler { RemoveEventHandler(eventHandler) } }
+    func applicationWillTerminate(_ notification: Notification) { frameAnimation?.stop(); model.presentationPolicy?.stop(); fullScreenSpaceProbe.reset(); model.shutdown(); if let panelKeyMonitor { NSEvent.removeMonitor(panelKeyMonitor) }; if let hotKey { UnregisterEventHotKey(hotKey) }; if let eventHandler { RemoveEventHandler(eventHandler) } }
+    private func fullScreenWindowLevel() -> Int? {
+        guard let screen = selectedScreen() else { return nil }
+        let space: FullScreenDetector.SpaceEvidence
+        if fullScreenSpaceProbe.read(on: screen) == .fullScreen {
+            space = NSScreen.screens.count == 1 || NSScreen.screensHaveSeparateSpaces
+                ? .fullScreenOnDisplay : .sharedFullScreenSpace
+        } else { space = .unknown }
+        return FullScreenDetector.coveringWindowLevel(on: screen, space: space)
+    }
     func selectedScreen() -> NSScreen? {
         let preferred = model.defaults.string(forKey: "screenID")
         if let preferred, let screen = NSScreen.screens.first(where: { screenID($0) == preferred }) { return screen }
@@ -1579,7 +1616,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if visible {
             let reveal = !panel.isVisible && model.presentationPolicy?.isFullScreen == true && model.expanded
             if model.presentationPolicy?.isFullScreen == true && model.expanded {
-                let playerLevel = FullScreenDetector.coveringWindowLevel(on: selectedScreen()) ?? 0
+                let playerLevel = fullScreenWindowLevel() ?? 0
                 panel.level = NSWindow.Level(rawValue: max(NSWindow.Level.statusBar.rawValue,
                     min(Int(CGShieldingWindowLevel()) + 1, playerLevel + 1)))
             }

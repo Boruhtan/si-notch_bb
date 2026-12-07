@@ -132,7 +132,9 @@ struct IslandView: View {
     var expandedContent: some View {
         VStack(spacing: 0) {
             HStack {
-                if model.showAgents {
+                if model.tab == .crons {
+                    Text(L10n.tr("crons.title")).font(.system(size: 11, weight: .medium)).foregroundStyle(NotchDesign.secondary)
+                } else if model.showAgents {
                     Text(L10n.tr("agents.title")).font(.system(size: 11, weight: .medium)).foregroundStyle(NotchDesign.secondary)
                 } else if model.showingAttention {
                     Text(L10n.tr("Внимание")).font(.system(size: 11, weight: .medium)).foregroundStyle(NotchDesign.secondary)
@@ -150,13 +152,14 @@ struct IslandView: View {
                 Button { model.setExpanded(false) } label: { Image(systemName: "chevron.up").font(.system(size: 11, weight: .semibold)) }.buttonStyle(IslandGlassButtonStyle()).controlSize(.small).padding(.leading, 4).help(L10n.tr("Свернуть")).accessibilityLabel(L10n.tr("Свернуть панель"))
             }
             .frame(height: model.headerHeight).padding(.horizontal, 20)
-            // Navigation stays at the top while either tab adapts its height.
+            // Navigation stays at the top as the panel changes height.
             navigation
             if let error = model.serverError {
                 Label(error.text, systemImage: "exclamationmark.triangle").font(.system(size: 11)).foregroundStyle(.red).padding(.horizontal, 22).padding(.bottom, 10)
             }
             VStack(spacing: 0) {
-                if model.showAgents { agentsList }
+                if model.tab == .crons { CronView(catalog: model.cronCatalog, connections: model.remoteConnections, visible: model.expanded) }
+                else if model.showAgents { agentsList }
                 else if model.showingAttention { AttentionQueueView(model: model) }
                 else {
                     if !model.showingHistory && (model.sessions.count > 3 || !model.search.isEmpty) {
@@ -209,12 +212,14 @@ struct IslandView: View {
             Rectangle().fill(.white.opacity(0.08)).frame(height: 1).padding(.horizontal, 20)
             HStack(spacing: 4) {
                 navigationTab(title: L10n.tr("agents.sessions"), symbol: "list.bullet", id: "sessions",
-                              selected: !model.showAgents && !model.showingAttention) { model.selectAgents(false) }
+                              selected: model.tab == .sessions && !model.showingAttention) { model.selectTab(.sessions) }
                 navigationTab(title: L10n.tr("Внимание"), symbol: "bell", id: "attention", selected: model.showingAttention,
                               badge: attentionCount > 0 ? "\(attentionCount)" : nil, badgeColor: .orange) { model.selectAttention() }
+                navigationTab(title: L10n.tr("crons.title"), symbol: "clock", id: "crons",
+                              selected: model.tab == .crons) { model.selectTab(.crons) }
                 navigationTab(title: L10n.tr("agents.title"), symbol: "terminal", id: "agents", selected: model.showAgents,
                               badge: L10n.tr("agents.onlineCount", model.agents.filter { $0.state == .online }.count),
-                              badgeHelp: L10n.tr("agents.presenceHelp")) { model.selectAgents(true) }
+                              badgeHelp: L10n.tr("agents.presenceHelp")) { model.selectTab(.agents) }
             }.padding(.horizontal, 16).frame(height: 39)
         }
     }
@@ -453,7 +458,6 @@ struct IslandView: View {
             .accessibilityLabel(title + " · " + status.label)
     }
     private func agentRow(_ agent: AgentConnection, compact: Bool) -> some View {
-        let style = ProviderStyle(provider: agent.provider)
         let presence = Circle().fill(agent.state == .online ? Color.green : Color.gray.opacity(0.5)).frame(width: 5, height: 5)
         let activity = HStack(spacing: 4) {
             Text(agent.activity.label).lineLimit(1)
@@ -462,7 +466,7 @@ struct IslandView: View {
         }
         let label = [agent.name, agent.state.label, agent.activity.label].joined(separator: " · ")
         return HStack(spacing: 8) {
-            Image(systemName: style.symbol).foregroundStyle(style.color).frame(width: 16)
+            ProviderGlyph(provider: agent.provider, size: 16)
             if compact {
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
@@ -522,7 +526,6 @@ struct SessionCard: View {
     var needsAgentResponse: Bool {
         [.waiting, .approval].contains(session.status) && session.lastEventID?.hasPrefix("interaction-submitted:") != true
     }
-    var providerStyle: ProviderStyle { ProviderStyle(provider: session.provider.lowercased() == "codex" && session.isWorkSession == true ? "work" : session.provider) }
     var content: SessionCardContent {
         SessionCardContent(session: session, displayTitle: model.displayTitle(session),
                            displayMessage: session.lastMessage.map { model.displayMessage(session, $0) }, statusLabel: session.status.label)
@@ -531,21 +534,30 @@ struct SessionCard: View {
         let _ = appLanguage
         let info = content
         let route = model.navigationAction(for: session)
+        let providerStyle = ProviderStyle(provider: ProviderArtwork.badgeID(for: info.providerID))
         let requests = model.interactions(for: session.id)
         let externalResponse = requests.isEmpty && model.pending[session.id] == nil && needsAgentResponse
         let showNavigation = attention != nil || !requests.isEmpty || externalResponse || selected
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .top, spacing: 7) {
                 Button { activateCard(route) } label: {
-                    HStack(alignment: .top, spacing: 11) {
-                        Circle().fill(session.status.tint).frame(width: 6, height: 6).padding(.top, 5)
+                    HStack(alignment: .top, spacing: 9) {
+                        ProviderBadge(provider: info.providerID)
+                            .overlay(alignment: .bottomTrailing) {
+                                Circle().fill(session.status.tint)
+                                    .frame(width: 6, height: 6)
+                                    .padding(1.5)
+                                    .background(.black, in: Circle())
+                                    .offset(x: 2.5, y: 2.5)
+                                    .accessibilityHidden(true)
+                            }
                         VStack(alignment: .leading, spacing: 5) {
                             Text(info.primaryTitle).font(.system(size: 12, weight: .medium, design: .monospaced)).foregroundStyle(.white.opacity(0.94))
                                 .lineLimit(selected ? 3 : 2).fixedSize(horizontal: false, vertical: true)
                             HStack(spacing: 6) {
-                                Label(profileLabel(info.providerName), systemImage: providerStyle.symbol)
+                                Text(profileLabel(info.providerName)).lineLimit(1)
                                     .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(providerStyle.color).lineLimit(1)
+                                    .foregroundStyle(providerStyle.color)
                                 if showProject || attention != nil, let project = info.projectName, !info.projectIsTitle {
                                     Text("·").foregroundStyle(NotchDesign.muted)
                                     Label(project, systemImage: "folder").lineLimit(1).truncationMode(.middle)
