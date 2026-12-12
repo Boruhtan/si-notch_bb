@@ -108,6 +108,20 @@ final class CodexDesktopStreamTests: XCTestCase {
         }
     }
 
+    func testFirstActiveSnapshotClassifiesTheTurnByItsStartTime() {
+        let now = Date()
+        let id = UUID().uuidString
+        for offset in [-30.0, -1.0, 60.0] {
+            var feed = CodexDesktopFeed(observationBeganAt: now.addingTimeInterval(-2))
+            let turn: [String: Any] = ["id": UUID().uuidString, "status": "inProgress",
+                "turnStartedAtMs": now.addingTimeInterval(offset).timeIntervalSince1970 * 1000]
+            let update = feed.consume(id: id, host: "local", change: ["type": "snapshot",
+                "revision": 1, "conversationState": ["id": id, "turns": [turn]]], now: now)
+            XCTAssertEqual(update.event?.kind, .working)
+            XCTAssertEqual(update.bootstrap, offset != -1)
+        }
+    }
+
     func testAllParallelSessionsSubscribeBeyondEight() throws {
         let server = try DesktopSocket()
         defer { server.finish() }
@@ -175,10 +189,18 @@ final class CodexDesktopStreamTests: XCTestCase {
             try DesktopSocket.snapshot(fd, id: id, status: "inProgress")
             try DesktopSocket.snapshot(fd, id: id, status: "completed", revision: 2)
             try DesktopSocket.snapshot(fd, id: id, status: "completed", revision: 3, title: "Updated history")
+            let question: [String: Any] = ["type": "agentMessage", "id": "old", "questions": [["title": "Old question"]]]
+            let turn: [String: Any] = ["turnId": "22222222-2222-4222-8222-222222222222",
+                "status": "inProgress", "items": [question]]
+            try DesktopSocket.send(fd, ["type": "broadcast", "method": "thread-stream-state-changed", "version": 11,
+                "sourceClientId": UUID().uuidString, "params": ["conversationId": id, "hostId": "local",
+                    "change": ["type": "snapshot", "revision": 4, "conversationState": ["id": id, "turns": [turn]]]]])
         }
         let queue = DispatchQueue(label: "si-notch.desktop-history-replay-test")
         var kinds: [AgentEventKind] = []
-        let stream = CodexDesktopStream(queue: queue, socketURL: server.url) { event, _ in
+        let stream = CodexDesktopStream(queue: queue, socketURL: server.url, onInteractions: { _, requests in
+            if !requests.isEmpty { replay.fulfill() }
+        }) { event, _ in
             kinds.append(event.kind)
             if kinds.count <= 2 { received.fulfill() } else { replay.fulfill() }
         }

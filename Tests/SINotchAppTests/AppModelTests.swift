@@ -46,6 +46,9 @@ final class AppModelTests: XCTestCase {
             XCTAssertEqual(replies.count, 1)
             XCTAssertEqual(replies[0]["decision"] as? String, "deny")
             XCTAssertEqual(replies[0]["request_id"] as? String, "one")
+            XCTAssertEqual(model.liveSessionCounts.attention, 0)
+            XCTAssertFalse([.approval, .waiting].contains(model.dominantStatus))
+            XCTAssertFalse(model.showingAttention)
             model.respondToInteraction(request, action: "allow")
             XCTAssertEqual(replies.count, 1)
         }
@@ -242,20 +245,44 @@ final class AppModelTests: XCTestCase {
         let deadline = model.pending["test"]!.expiresAt
         model.tick(at: deadline + 1)
         XCTAssertNil(model.pending["test"])
+        XCTAssertEqual(model.attentionCount, 0)
+        XCTAssertEqual(model.liveSessionCounts.attention, 0)
+        XCTAssertTrue(model.attentionItems.isEmpty)
+        XCTAssertFalse(model.showingAttention)
         XCTAssertEqual(replies.count, 1)
         let result = try! JSONSerialization.jsonObject(with: replies[0]) as! [String: Any]
         XCTAssertEqual(result["decision"] as? String, "timeout")
     }
     @MainActor
+    func testTenConcurrentDecisionsEachHaveTheirOwnReply() throws {
+        let model = makeModel()
+        defer { model.shutdown() }
+        var replies: [Int: String] = [:]
+        for i in 0..<10 {
+            model.receive(payload("s\(i)", request: "r\(i)")) {
+                replies[i] = (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["decision"] as? String
+            }
+        }
+        XCTAssertTrue(replies.isEmpty)
+        XCTAssertEqual(model.pending.count, 10)
+        for i in (0..<10).reversed() {
+            let request = try XCTUnwrap(model.interactions(for: "s\(i)").first)
+            model.respondToInteraction(request, action: "deny")
+            XCTAssertEqual(replies[i], "deny")
+            XCTAssertEqual(model.attentionCount, i)
+        }
+    }
+
+    @MainActor
     func testPendingDecisionQuotaReservesCapacityForObservations() async {
         let model = makeModel()
-        for i in 0..<8 { model.receive(payload("s\(i)", request: "r\(i)")) { _ in } }
-        XCTAssertEqual(model.pending.count, 8)
+        for i in 0..<AgentInteraction.maximumPending { model.receive(payload("s\(i)", request: "r\(i)")) { _ in } }
+        XCTAssertEqual(model.pending.count, AgentInteraction.maximumPending)
         var response = Data()
         model.receive(payload("overflow", request: "r9")) { response = $0 }
         let result = try! JSONSerialization.jsonObject(with: response) as! [String: Any]
         XCTAssertEqual(result["decision"] as? String, "busy")
-        XCTAssertEqual(model.pending.count, 8)
+        XCTAssertEqual(model.pending.count, AgentInteraction.maximumPending)
         model.receive(payload("normal", request: "unused", event: "agent.completed", wait: false)) { _ in }
         XCTAssertEqual(model.store.sessions["normal"]?.status.rawValue, "completed")
     }

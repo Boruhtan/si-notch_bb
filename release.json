@@ -1,6 +1,6 @@
 {
-  "version": "0.4.42-bb.15",
-  "build": "79",
+  "version": "0.4.46-bb.16",
+  "build": "102",
   "repository": "Boruhtan/si-notch_bb",
   "updatePublicKey": "elQVhD2kVKKYeCZ0yFusGF50I1JZSQCNd7H6xMovJAY=",
   "pluginUpdates": [
@@ -12,5 +12,6 @@
       "installURL": "https://github.com/Boruhtan/si-notch_bb/tree/codex/hermes-local-identities/plugins/hermes#native-hermes-installation"
     }
   ],
-  "updatesDisabled": true
+  "updatesDisabled": true,
+  "nativeActivity": false
 }

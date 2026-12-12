@@ -8,6 +8,12 @@ struct CodexSessionObservation {
     let isBootstrap: Bool
     let isHistoryOnly: Bool
 
+    static func isLiveStart(_ start: Date?, observedSince: Date?, now: Date) -> Bool {
+        guard let start, let observedSince, start > observedSince else { return false }
+        // Rollouts and Desktop round timestamps to milliseconds.
+        return (-0.001...180).contains(now.timeIntervalSince(start))
+    }
+
     init(event: AgentEvent, isBootstrap: Bool, isHistoryOnly: Bool = false) {
         self.event = event; self.isBootstrap = isBootstrap; self.isHistoryOnly = isHistoryOnly
     }
@@ -35,6 +41,8 @@ struct CodexRolloutScanner {
         var model: String?
         var effort: String?
         var tools: [String: String] = [:]
+        var questions = CodexQuestionHints()
+        var ended = false
     }
 
     private struct Candidate {
@@ -48,8 +56,11 @@ struct CodexRolloutScanner {
     let includeContent: Bool
     private let historySessionKeys: Set<String>
     var silenceInterval: TimeInterval = 15 * 60
+    private var observationBeganAt: Date?
     private var files: [String: FileState] = [:]
     private var directories = SessionDirectoryCache()
+    private var lastDiscovery = Date.distantPast
+    private var needsDiscovery = false
 
     private let maximumLineBytes = 256 * 1_024
     private let maximumBootstrapBytes = 4 * 1_024 * 1_024
@@ -73,12 +84,14 @@ struct CodexRolloutScanner {
                     readIncrement(candidate, state: &state, now: now, into: &observations)
                     files[key] = state
                 }
-            } else if let state = bootstrap(candidate, now: now, into: &observations) {
+            } else if let state = bootstrap(candidate, now: now,
+                liveStartsSince: files[key] == nil && historySessionKeys.isEmpty ? observationBeganAt : nil,
+                into: &observations) {
                 files[key] = state
             }
         }
         for key in files.keys.sorted() {
-            guard var state = files[key], let activity = state.activityAt,
+            guard var state = files[key], let activity = state.activityAt, state.questions.accepted.isEmpty,
                   state.activeTurnID != nil, state.visible, !state.idleAfterSilence,
                   now.timeIntervalSince(activity) >= silenceInterval else { continue }
             state.idleAfterSilence = true
@@ -88,14 +101,50 @@ struct CodexRolloutScanner {
         }
         let live = Set(selected.map { $0.url.path })
         files = files.filter { live.contains($0.key) }
+        if observationBeganAt == nil { observationBeganAt = now }
         return observations
+    }
+
+    // Long turns can start before the bounded startup tail. Once the local
+    // runtime confirms a live turn, keep tracking its completion in the file.
+    mutating func bindLocalTurns(_ sessions: [String: CodexLocalSession], now: Date = Date()) {
+        for key in files.keys {
+            guard var state = files[key], !state.ended, state.activeTurnID == nil,
+                  state.isInternalSession != true, let current = sessions[state.sessionID] else { continue }
+            state.activeTurnID = current.turn
+            state.activeTurnStartedAt = now
+            state.activityAt = now
+            state.visible = true
+            files[key] = state
+        }
+    }
+
+    func localHints(now: Date = Date()) -> [CodexLocalHint] {
+        files.values.compactMap { state in
+            guard !state.ended, state.isInternalSession != true else { return nil }
+            return CodexLocalHint(sessionID: state.sessionID, turnID: state.activeTurnID,
+                questions: state.questions.accepted.filter { now.timeIntervalSince($0.value) >= -1 },
+                partialAnswers: state.questions.partialAnswers)
+        }
+    }
+
+    // A writer can keep its file open past the idle cutoff. A local hook
+    // wakes discovery, but only verified rollout metadata can admit a session.
+    mutating func markHookObserved(sessionID: String) {
+        guard UUID(uuidString: sessionID) != nil,
+              !files.values.contains(where: { $0.sessionID == sessionID }) else { return }
+        needsDiscovery = true
     }
 
     private mutating func candidates(now: Date, changedPaths: [URL]?) -> [Candidate] {
         var urls = Set(files.keys.map { URL(fileURLWithPath: $0) })
-        if let changedPaths {
-            urls.formUnion(changedPaths)
-        } else {
+        if let changedPaths { urls.formUnion(changedPaths) }
+        // FSEvents can coalesce appends to a resumed file. Reconcile even
+        // without hooks, and coalesce bursts of hooks for unknown sessions.
+        let elapsed = now.timeIntervalSince(lastDiscovery)
+        if changedPaths == nil || elapsed < 0 || elapsed >= (needsDiscovery ? 2 : 60) {
+            lastDiscovery = now
+            needsDiscovery = false
             var folders = [sessionsRoot]
             for width in [4, 2, 2] {
                 folders = folders.flatMap { folder in
@@ -146,7 +195,7 @@ struct CodexRolloutScanner {
         return found.sorted { $0.modified > $1.modified }
     }
 
-    private func bootstrap(_ candidate: Candidate, now: Date,
+    private func bootstrap(_ candidate: Candidate, now: Date, liveStartsSince: Date? = nil,
                            into observations: inout [CodexSessionObservation]) -> FileState? {
         guard let handle = try? FileHandle(forReadingFrom: candidate.url) else { return nil }
         defer { try? handle.close() }
@@ -171,13 +220,11 @@ struct CodexRolloutScanner {
         do { bytes = try handle.read(upToCount: bootstrapBytes) ?? Data() }
         catch { return nil }
         state.offset = start + UInt64(bytes.count)
-        var data = bytes
-        if start > firstLineEnd {
-            guard let boundary = data.firstIndex(of: 10) else { return state }
-            data.removeSubrange(...boundary)
-        }
-        consume(data, state: &state, now: now, bootstrap: true, into: &observations)
-        if state.activeTurnID != nil, let activity = state.activityAt,
+        // A bounded tail may start midway through a record. The newline
+        // terminating it can arrive in a later poll.
+        state.discardingLongLine = start > firstLineEnd
+        consume(bytes, state: &state, now: now, bootstrap: true, liveStartsSince: liveStartsSince, into: &observations)
+        if !state.visible, state.activeTurnID != nil, let activity = state.activityAt,
            now.timeIntervalSince(activity) >= -60, now.timeIntervalSince(activity) <= 3 * 60 {
             state.visible = true
             observations.append(CodexSessionObservation(event: event(.working, state: state, now: activity,
@@ -188,39 +235,60 @@ struct CodexRolloutScanner {
 
     private func readIncrement(_ candidate: Candidate, state: inout FileState, now: Date,
                                into observations: inout [CodexSessionObservation]) {
-        // A very large append is bounded: its final tail is treated as a fresh
-        // snapshot, never replayed as a sequence of actions.
-        if candidate.size - state.offset > UInt64(maximumBootstrapBytes) {
-            if let replacement = bootstrap(candidate, now: now, into: &observations) { state = replacement }
-            return
-        }
         guard let handle = try? FileHandle(forReadingFrom: candidate.url) else { return }
         defer { try? handle.close() }
-        guard (try? handle.seek(toOffset: state.offset)) != nil,
-              let bytes = try? handle.read(upToCount: min(maximumIncrementBytes,
-                Int(candidate.size - state.offset))) else { return }
-        state.offset += UInt64(bytes.count)
-        consume(bytes, state: &state, now: now, bootstrap: false, into: &observations)
+        guard (try? handle.seek(toOffset: state.offset)) != nil else { return }
+        // Compaction records can exceed the startup tail. Keep the live
+        // cursor and skip oversized lines without losing turn or question IDs.
+        let end = min(candidate.size, state.offset + UInt64(maximumBootstrapBytes))
+        while state.offset < end {
+            let count = min(maximumIncrementBytes, Int(end - state.offset))
+            guard let bytes = try? handle.read(upToCount: count), !bytes.isEmpty else { break }
+            state.offset += UInt64(bytes.count)
+            consume(bytes, state: &state, now: now, bootstrap: false, into: &observations)
+        }
     }
 
-    private func consume(_ bytes: Data, state: inout FileState, now: Date, bootstrap: Bool,
+    private func consume(_ bytes: Data, state: inout FileState, now: Date, bootstrap: Bool, liveStartsSince: Date? = nil,
                          into observations: inout [CodexSessionObservation]) {
-        var buffer = state.partial + bytes
-        state.partial.removeAll(keepingCapacity: true)
+        var start = bytes.startIndex
         if state.discardingLongLine {
-            guard let boundary = buffer.firstIndex(of: 10) else { return }
-            buffer.removeSubrange(...boundary)
+            guard let boundary = bytes.firstIndex(of: 10) else { return }
+            start = boundary + 1
             state.discardingLongLine = false
         }
-        while let boundary = buffer.firstIndex(of: 10) {
-            let line = Data(buffer[..<boundary])
-            buffer.removeSubrange(...boundary)
-            if line.count <= maximumLineBytes, let record = json(line) {
-                consumeRecord(record, state: &state, now: now, bootstrap: bootstrap, into: &observations)
+        var restoring = bootstrap
+        // Slice complete lines in place. Only a split record needs a copy.
+        while let boundary = bytes[start...].firstIndex(of: 10) {
+            let range = start..<boundary
+            start = boundary + 1
+            guard state.partial.count + range.count <= maximumLineBytes else {
+                state.partial = Data()
+                continue
+            }
+            let line: Data
+            if state.partial.isEmpty { line = bytes[range] }
+            else {
+                state.partial.append(bytes[range])
+                line = state.partial
+                state.partial = Data()
+            }
+            if let record = json(line) {
+                // Codex may create the rollout and append its first turn between two polls.
+                // Only a dated start in the observation window makes that turn live.
+                if let since = liveStartsSince, record["type"] as? String == "event_msg",
+                   let payload = record["payload"] as? [String: Any], payload["type"] as? String == "task_started" {
+                    restoring = !CodexSessionObservation.isLiveStart(recordDate(record), observedSince: since, now: now)
+                }
+                consumeRecord(record, state: &state, now: now, bootstrap: restoring, into: &observations)
             }
         }
-        if buffer.count > maximumLineBytes { state.discardingLongLine = true }
-        else { state.partial = buffer }
+        if state.partial.count + bytes.endIndex - start > maximumLineBytes {
+            state.partial = Data()
+            state.discardingLongLine = true
+        } else if start < bytes.endIndex {
+            state.partial.append(bytes[start...])
+        }
     }
 
     private func consumeRecord(_ record: [String: Any], state: inout FileState, now: Date,
@@ -228,15 +296,18 @@ struct CodexRolloutScanner {
         guard let kind = record["type"] as? String,
               let payload = record["payload"] as? [String: Any] else { return }
         if kind == "turn_context" {
+            if let active = state.activeTurnID, let reported = payload["turn_id"] as? String,
+               reported != active { return }
             state.model = Self.safeText(payload["model"], maximum: 256) ?? state.model
             state.effort = Self.safeText(payload["effort"], maximum: 128) ?? state.effort
             if state.visible && !bootstrap {
                 observations.append(CodexSessionObservation(event: event(.usageUpdated, state: state,
-                    now: Self.recordDate(record) ?? now, id: "rollout:\(state.activeTurnID ?? "unknown"):model:\(state.offset)"), isBootstrap: false))
+                    now: recordDate(record) ?? now, id: "rollout:\(state.activeTurnID ?? "unknown"):model:\(state.offset)"), isBootstrap: false))
             }
             return
         }
-        guard let stamp = Self.recordDate(record) else { return }
+        guard let stamp = recordDate(record) else { return }
+        if includeContent, kind == "response_item", state.questions.observe(payload, at: stamp) { return }
         if includeContent, kind == "response_item", payload["type"] as? String == "message" {
             let role = payload["role"] as? String
             if role == "user", let prompt = SessionSnippet.message(payload["content"]) { state.prompt = prompt; state.message = nil }
@@ -253,7 +324,15 @@ struct CodexRolloutScanner {
         if kind == "event_msg" {
             switch payload["type"] as? String {
             case "user_message" where includeContent:
-                if let prompt = SessionSnippet.text(payload["message"]) { state.prompt = prompt; state.message = nil }
+                if let text = payload["message"] as? String, let answers = CodexDesktopState.replyQuestionIDs(text) {
+                    state.questions.resolve(answers)
+                    return
+                }
+                if let prompt = SessionSnippet.text(payload["message"]) {
+                    state.questions.notePlainReply()
+                    state.prompt = prompt
+                    state.message = nil
+                }
                 if state.visible && !bootstrap,
                    let item = HistoryContent.message(id: "user-\(state.offset)", role: .user, content: payload["message"]) {
                     observations.append(CodexSessionObservation(event: event(.usageUpdated, state: state,
@@ -261,6 +340,9 @@ struct CodexRolloutScanner {
                 }
             case "task_started":
                 guard let turn = payload["turn_id"] as? String, UUID(uuidString: turn) != nil else { return }
+                if state.activeTurnID != turn { state.effort = nil }
+                state.ended = false
+                state.questions = CodexQuestionHints()
                 state.activeTurnID = turn
                 state.activeTurnStartedAt = stamp
                 state.activityAt = stamp
@@ -284,6 +366,8 @@ struct CodexRolloutScanner {
                 guard let turn = state.activeTurnID,
                       payload["turn_id"] as? String == turn else { return }
                 state.message = includeContent ? SessionSnippet.text(payload["last_agent_message"]) ?? state.message : nil
+                state.ended = true
+                state.questions = CodexQuestionHints()
                 state.activeTurnID = nil
                 state.activeTurnStartedAt = nil
                 state.activityAt = stamp
@@ -312,6 +396,8 @@ struct CodexRolloutScanner {
                         timestamp: stamp, id: "rollout:\(turn):archived-end", turnID: turn)
                     observations.append(CodexSessionObservation(event: ended, isBootstrap: false, isHistoryOnly: true))
                 }
+                state.ended = true
+                state.questions = CodexQuestionHints()
                 state.activeTurnID = nil
                 state.activeTurnStartedAt = nil
                 state.activityAt = stamp
@@ -348,13 +434,19 @@ struct CodexRolloutScanner {
             case "function_call", "custom_tool_call":
                 guard let name = Self.safeText(payload["name"], maximum: 80),
                       name.range(of: "^[A-Za-z0-9_.:-]+$", options: .regularExpression) != nil else { return }
-                if state.tools.count < 32 { state.tools[callID] = name }
+                guard state.tools.count < 32 else { return }
+                state.tools[callID] = name
                 state.activityAt = stamp
                 state.visible = true
                 state.idleAfterSilence = false
-                observations.append(CodexSessionObservation(event: event(.toolStarted, state: state,
-                    now: stamp, id: "rollout:\(callID):tool-start", toolName: name, historyItems: includeContent ?
-                        HistoryContent.command(id: callID, name: name, arguments: payload["arguments"] ?? payload["input"]).map { [$0] } : nil), isBootstrap: false))
+                let command = includeContent ? HistoryContent.command(id: callID, name: name,
+                    arguments: payload["arguments"] ?? payload["input"]) : nil
+                var start = event(.toolStarted, state: state, now: stamp, id: "rollout:\(callID):tool-start",
+                    toolName: name, historyItems: command.map { [$0] })
+                if let tool = name.split(separator: ".").last, ["exec_command", "shell_command", "shell", "bash", "terminal"].contains(tool) {
+                    start.toolCommand = ToolCommand.label(command?.text)
+                }
+                observations.append(CodexSessionObservation(event: start, isBootstrap: false))
             case "function_call_output", "custom_tool_call_output":
                 guard let name = state.tools.removeValue(forKey: callID) else { return }
                 state.activityAt = stamp
@@ -382,12 +474,17 @@ struct CodexRolloutScanner {
         return string
     }
 
-    private static func recordDate(_ record: [String: Any]) -> Date? {
+    private func recordDate(_ record: [String: Any]) -> Date? {
         guard let value = record["timestamp"] as? String else { return nil }
+        return fractionalTimestamp.date(from: value) ?? wholeTimestamp.date(from: value)
+    }
+
+    private let fractionalTimestamp: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: value) ?? ISO8601DateFormatter().date(from: value)
-    }
+        return formatter
+    }()
+    private let wholeTimestamp = ISO8601DateFormatter()
 
     private func json(_ data: Data) -> [String: Any]? {
         guard !data.isEmpty, data.count <= maximumLineBytes else { return nil }
@@ -407,6 +504,8 @@ final class CodexSessionObserver {
     private let onInteractions: (String, [CodexInteraction]) -> Void
     private var scanner: CodexRolloutScanner
     private var desktopScanner = CodexDesktopScanner()
+    private var localMonitor: CodexLocalMonitor?
+    private let onLocal: ([String: CodexLocalSession], Bool) -> Void
     private var desktopStream: CodexDesktopStream?
     private var rolloutWatcher: CodexRolloutWatcher?
     private var timer: DispatchSourceTimer?
@@ -415,12 +514,14 @@ final class CodexSessionObserver {
             .appendingPathComponent(".codex/sessions", isDirectory: true),
          pollInterval: TimeInterval = 1,
          onHistory: @escaping (AgentEvent) -> Void = { _ in },
+         onLocal: @escaping ([String: CodexLocalSession], Bool) -> Void = { _, _ in },
          onInteractions: @escaping (String, [CodexInteraction]) -> Void = { _, _ in },
          onEvent: @escaping (AgentEvent, Bool) -> Void) {
         scanner = CodexRolloutScanner(sessionsRoot: sessionsRoot, includeContent: true)
         interval = max(0.25, pollInterval)
         self.onEvent = onEvent
         self.onHistory = onHistory
+        self.onLocal = onLocal
         self.onInteractions = onInteractions
     }
 
@@ -447,6 +548,16 @@ final class CodexSessionObserver {
                     self.onEvent(event, bootstrap)
                 }
             }
+            let standard = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/sessions")
+            if self.scanner.sessionsRoot.path == standard.resolvingSymlinksInPath().path {
+                self.localMonitor = CodexLocalMonitor(queue: self.queue) { [weak self] snapshots, bootstrap in
+                    self?.scanner.bindLocalTurns(snapshots)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.isCurrent(currentGeneration) else { return }
+                        self.onLocal(snapshots, bootstrap)
+                    }
+                }
+            }
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
             timer.schedule(deadline: .now(), repeating: self.interval, leeway: .milliseconds(100))
             timer.setEventHandler { [weak self] in
@@ -454,6 +565,7 @@ final class CodexSessionObserver {
                 let desktop = self.desktopScanner.poll()
                 let rollouts = self.scanner.poll(changedPaths: self.rolloutWatcher?.takeChanges())
                 self.desktopStream?.observe(rollouts + desktop)
+                self.localMonitor?.poll(self.scanner.localHints().filter { self.desktopStream?.contains($0.sessionID) != true })
                 // A fresh Desktop stream owns the lifecycle. File snapshots and
                 // log lines must not replay older states over its current turn.
                 let observations = (rollouts + desktop).filter {
@@ -485,6 +597,11 @@ final class CodexSessionObserver {
         generation &+= 1
         lifecycleLock.unlock()
         queue.async { [weak self] in
+            if let self {
+                self.scanner = CodexRolloutScanner(sessionsRoot: self.scanner.sessionsRoot, includeContent: true)
+                self.desktopScanner = CodexDesktopScanner()
+                self.localMonitor = nil
+            }
             self?.timer?.cancel()
             self?.timer = nil
             self?.desktopStream?.stop()
@@ -494,8 +611,19 @@ final class CodexSessionObserver {
         }
     }
 
+    func markHookObserved(sessionID: String) {
+        queue.async { [weak self] in self?.scanner.markHookObserved(sessionID: sessionID) }
+    }
+
     func respond(_ request: CodexInteraction, action: String?, answers: [String: String], completion: @escaping (Bool) -> Void) {
         queue.async { [weak self] in
+            if request.local {
+                guard let monitor = self?.localMonitor, action == nil else {
+                    DispatchQueue.main.async { completion(false) }; return
+                }
+                monitor.answer(request, answers: answers) { success in DispatchQueue.main.async { completion(success) } }
+                return
+            }
             guard let stream = self?.desktopStream else { DispatchQueue.main.async { completion(false) }; return }
             stream.respond(request, action: action, answers: answers) { success in
                 DispatchQueue.main.async { completion(success) }

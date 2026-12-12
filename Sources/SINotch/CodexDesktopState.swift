@@ -43,11 +43,15 @@ struct CodexDesktopState {
         return true
     }
 
-    func event(sessionID: String, now: Date = Date()) -> AgentEvent? {
-        guard root["id"] as? String == sessionID else { return nil }
+    var latestTurn: [String: Any] {
         let history = ((root["turnHistory"] as? [String: Any])?["history"] as? [String: Any])?["entitiesByKey"] as? [String: Any]
         let turns = (history?.values.compactMap { $0 as? [String: Any] } ?? []) + (root["turns"] as? [[String: Any]] ?? [])
-        let turn = turns.max { ($0["turnStartedAtMs"] as? Double ?? 0) < ($1["turnStartedAtMs"] as? Double ?? 0) } ?? [:]
+        return turns.max { ($0["turnStartedAtMs"] as? Double ?? 0) < ($1["turnStartedAtMs"] as? Double ?? 0) } ?? [:]
+    }
+
+    func event(sessionID: String, now: Date = Date()) -> AgentEvent? {
+        guard root["id"] as? String == sessionID else { return nil }
+        let turn = latestTurn
         let items = turn["items"] as? [[String: Any]] ?? []
         let historyItems = HistoryContent.bounded(items.enumerated().suffix(64).compactMap { index, item -> AgentHistoryItem? in
             let id = item["id"] as? String ?? "item-\(index)"
@@ -93,7 +97,7 @@ struct CodexDesktopState {
         let usage = root["latestTokenUsageInfo"] as? [String: Any] ?? [:]
         let total = usage["total"] as? [String: Any] ?? [:]
         let last = usage["last"] as? [String: Any] ?? [:]
-        return AgentEvent(sessionID: sessionID, provider: "codex", kind: kind, timestamp: now,
+        var event = AgentEvent(sessionID: sessionID, provider: "codex", kind: kind, timestamp: now,
             id: "desktop-stream:\(sessionID):\(revision ?? 0)", title: SessionSnippet.text(root["title"], limit: 160),
             projectPath: SessionSnippet.text(root["cwd"], limit: 4096), message: SessionSnippet.text(message?["text"]),
             toolName: tool.flatMap(Self.toolName),
@@ -106,6 +110,10 @@ struct CodexDesktopState {
             attentionRequestID: attention,
             isWorkSession: CodexSessionOrigin.isWork(originator: root["originator"], serviceName: root["serviceName"]),
             historyItems: historyItems.isEmpty ? nil : historyItems)
+        if kind == .working, tool?["type"] as? String == "commandExecution" {
+            event.toolCommand = ToolCommand.label(tool?["command"] as? String)
+        }
+        return event
     }
 
     private static func attentionRequest(in root: [String: Any], turn: [String: Any]) -> String? {
@@ -124,14 +132,7 @@ struct CodexDesktopState {
         guard turn["status"] as? String == "inProgress", let turnID else { return nil }
         let items = turn["items"] as? [[String: Any]] ?? []
         let superseded = supersededAsyncQuestionMessageIDs(items)
-        let answered = Set(items.flatMap { item -> [String] in
-            let type = item["type"] as? String
-            guard type == "userMessage" || (type == "steeringUserMessage" && item["status"] as? String == "accepted"),
-                  let content = item[type == "userMessage" ? "content" : "input"] as? [[String: Any]],
-                  content.count == 1, content[0]["type"] as? String == "text",
-                  let text = content[0]["text"] as? String else { return [] }
-            return Self.replyQuestionIDs(text) ?? []
-        })
+        let answered = answeredQuestionIDs(items)
         for item in items where item["type"] as? String == "agentMessage" {
             guard let messageID = item["id"] as? String, !superseded.contains(messageID),
                   let questions = item["questions"] as? [Any] else { continue }
@@ -144,23 +145,50 @@ struct CodexDesktopState {
         return nil
     }
 
-    /// Async question metadata remains on the original agent message after the
-    /// conversation has moved on. A user reply followed by agent output retires
-    /// those questions even when the reply did not use the structured form.
+    /// An accepted answer may share a message with other text or attachments.
+    /// Status, controls and submission confirmation must agree on its identity.
+    static func answeredQuestionIDs(_ items: [[String: Any]]) -> Set<String> {
+        Set(items.flatMap { item -> [String] in
+            let type = item["type"] as? String
+            guard type == "userMessage" || (type == "steeringUserMessage" && item["status"] as? String == "accepted") else { return [] }
+            let blocks = (item["content"] ?? item["input"]) as? [[String: Any]] ?? []
+            return blocks.flatMap { replyQuestionIDs($0["text"] as? String ?? "") ?? [] }
+        })
+    }
+
+    /// Items appear in start order. A status patch to an earlier tool stays
+    /// before the reply and must not count as new work.
+    static func isToolStart(_ item: [String: Any]) -> Bool {
+        switch item["type"] as? String {
+        case "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall",
+             "webSearch", "imageGeneration", "collabAgentToolCall": return true
+        default: return false
+        }
+    }
+
+    /// A plain reply is confirmed by the next visible message or new tool.
+    /// Background tools alone never resolve an outstanding question.
     static func supersededAsyncQuestionMessageIDs(_ items: [[String: Any]]) -> Set<String> {
         var open: Set<String> = [], replied: Set<String> = [], superseded: Set<String> = []
         for item in items {
             switch item["type"] as? String {
-            case "userMessage": replied.formUnion(open)
-            case "steeringUserMessage" where item["status"] as? String == "accepted": replied.formUnion(open)
-            case "agentMessage" where item["phase"] as? String != "analysis":
-                superseded.formUnion(replied)
-                open.subtract(replied)
-                replied.removeAll()
-                if let id = item["id"] as? String, (item["questions"] as? [Any])?.isEmpty == false {
+            case "userMessage", "steeringUserMessage":
+                guard item["type"] as? String == "userMessage" || item["status"] as? String == "accepted" else { continue }
+                // A structured answer resolves only the listed question IDs.
+                let blocks = (item["content"] ?? item["input"]) as? [[String: Any]] ?? []
+                if !blocks.contains(where: { replyQuestionIDs($0["text"] as? String ?? "") != nil }) {
+                    replied.formUnion(open)
+                }
+            default:
+                let message = item["type"] as? String == "agentMessage" && item["phase"] as? String != "analysis"
+                if !replied.isEmpty, message || isToolStart(item) {
+                    superseded.formUnion(replied)
+                    open.subtract(replied)
+                    replied.removeAll()
+                }
+                if message, let id = item["id"] as? String, (item["questions"] as? [Any])?.isEmpty == false {
                     open.insert(id)
                 }
-            default: break
             }
         }
         return superseded
@@ -189,7 +217,7 @@ struct CodexDesktopState {
         case "fileChange": return "apply_patch"
         case "webSearch": return "web_search"
         case "imageGeneration": return "image_generation"
-        case "mcpToolCall": return SessionSnippet.text(item["tool"], limit: 100)
+        case "mcpToolCall", "dynamicToolCall": return SessionSnippet.text(item["tool"], limit: 100)
         default: return nil
         }
     }

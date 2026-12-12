@@ -2,15 +2,23 @@ import AppKit
 import Combine
 import SwiftUI
 import Carbon
+import OSLog
 import ServiceManagement
 import SINotchCore
 import SINotchTransport
+#if SI_NATIVE_LIVE_ACTIVITY
+import WidgetKit
+#endif
 
 @main
 struct SINotchMain {
     static func main() {
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--install-update" {
             exit(UpdateInstaller.run(receipt: URL(fileURLWithPath: CommandLine.arguments[2])))
+        }
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--export-live-companions" {
+            do { try LiveCompanionArtwork.export(to: URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)); return }
+            catch { fputs("Cannot export companion artwork: \(error.localizedDescription)\n", stderr); exit(1) }
         }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
@@ -42,8 +50,13 @@ final class AppModel: ObservableObject {
     @Published var connectionReceipts: [String: AgentConnection.Observation] = [:]
     @Published var activity: [String: [SessionActivity]] = [:]
     @Published var selectedID: String?
-    @Published var pending: [String: PendingRequest] = [:]
-    @Published var codexInteractions: [String: [CodexInteraction]] = [:]
+    private var filterBeforeAttention: String?
+    @Published var selectedAttention: AttentionItem.ID?
+    var interactionDrafts: [String: [String: String]] = [:]
+    @Published var pending: [String: PendingRequest] = [:] { didSet { pruneDrafts() } }
+    @Published var codexInteractions: [String: [CodexInteraction]] = [:] { didSet { pruneDrafts() } }
+    @Published private var localCodex: [String: CodexLocalSession] = [:]
+    private var answeredLocalRequests = Set<String>()
     @Published var interactionSubmitting: Set<String> = []
     @Published var interactionErrors: Set<String> = []
     var codexResponder: ((CodexInteraction, String?, [String: String], @escaping (Bool) -> Void) -> Void)?
@@ -54,7 +67,15 @@ final class AppModel: ObservableObject {
     private var navigationGeneration = 0
     @Published var settingsError: AppDisplayError?
     @Published var activeFilter = "Все" {
-        didSet { if oldValue != activeFilter { sessionQueryChanged() } }
+        didSet {
+            if oldValue != activeFilter {
+                if showingAttention {
+                    // Never reopen the conversation archive on an automatic dismissal.
+                    filterBeforeAttention = oldValue == "history.title" ? "Все" : oldValue
+                } else { filterBeforeAttention = nil; attentionGroup = nil }
+                sessionQueryChanged()
+            }
+        }
     }
     @Published var search = "" {
         didSet { if oldValue != search { sessionQueryChanged() } }
@@ -112,6 +133,7 @@ final class AppModel: ObservableObject {
     private var expansionGeneration: UInt64 = 0
     private var revealGeneration: UInt64 = 0
     private var expansionOrigin: IslandExpansionOrigin = .manual
+    private var requestBrowseSessionID: String?
     private var codexServiceSessions = CodexServiceSessionFilter()
     private struct ObservedAttention {
         let id: String
@@ -128,9 +150,7 @@ final class AppModel: ObservableObject {
     let soundPlayer: EventSoundPlayer
     let usage = UsageController()
     let quota: CodexQuotaController
-    private var usageSubscription: AnyCancellable?
     let history: HistoryController
-    private var historySubscription: AnyCancellable?
     private var sessionSounds = SessionSoundPolicy()
     private var presenceObservers: [NSObjectProtocol] = []
 
@@ -147,7 +167,112 @@ final class AppModel: ObservableObject {
     }
 
     var sessionFilter: SessionFilter { SessionFilter(directories: defaults.string(forKey: "blockedDirectories") ?? "", promptPrefixes: defaults.string(forKey: "blockedPromptPrefixes") ?? "") }
-    var sessions: [AgentSession] { store.orderedSessions.filter { AgentConnection.isTask($0) && !sessionFilter.hides(path: $0.projectPath, firstPrompt: $0.firstPrompt) } }
+    var sessions: [AgentSession] { visibleSessions(in: store.sessions.values) }
+
+    private func visibleSessions(in candidates: some Sequence<AgentSession>) -> [AgentSession] {
+        let filter = sessionFilter
+        let dates = store.phaseDates
+        func priority(_ status: AgentStatus) -> Int {
+            switch status {
+            case .approval, .waiting: return 0
+            case .working: return 1
+            case .failed: return 2
+            case .completed, .idle, .ended: return 3
+            }
+        }
+        return candidates.filter { Self.isVisibleTask($0, filter: filter) }.sorted { a, b in
+            let lhs = priority(a.status), rhs = priority(b.status)
+            if lhs != rhs { return lhs < rhs }
+            let first = dates[a.id] ?? a.createdAt, second = dates[b.id] ?? b.createdAt
+            if first != second { return first > second }
+            return a.id < b.id
+        }
+    }
+
+    private static func isVisibleTask(_ session: AgentSession, filter: SessionFilter) -> Bool {
+        AgentConnection.isTask(session) && !filter.hides(path: session.projectPath, firstPrompt: session.firstPrompt)
+    }
+    let sessionPresentation: SessionPresentation
+    enum LivePanelPhase: Equatable { case hidden, open, closing }
+    @Published private(set) var livePanelPhase: LivePanelPhase = .hidden
+    private var livePanelPointerEntered = false
+    private var livePanelHasFullscreenAdmission = false
+    var livePanelAdmittedInFullscreen: Bool {
+        livePanelHasFullscreenAdmission && sessionPresentation.mode == .liveActivity && livePanelPhase != .hidden
+    }
+    private(set) var menuFullscreenDisplayID: String?
+    func openFromFullscreenMenu(on displayID: String) {
+        guard sessionPresentation.allowsNotch else { return }
+        menuFullscreenDisplayID = displayID
+        setExpanded(true, reason: "menu-fullscreen")
+    }
+    var canExpandNotch: Bool {
+        (presentationPolicy?.isFullScreen != true || livePanelAdmittedInFullscreen || menuFullscreenDisplayID != nil) &&
+            (sessionPresentation.allowsNotch || (sessionPresentation.mode == .liveActivity && livePanelPhase == .open))
+    }
+    var canDrawPanel: Bool {
+        (presentationPolicy?.isFullScreen != true || livePanelAdmittedInFullscreen || menuFullscreenDisplayID != nil) &&
+            (sessionPresentation.allowsNotch || (sessionPresentation.mode == .liveActivity && livePanelPhase != .hidden))
+    }
+    @discardableResult
+    func admitLivePanel(explicitFullscreenCard: Bool = false) -> Bool {
+        guard sessionPresentation.mode == .liveActivity,
+              explicitFullscreenCard || presentationPolicy?.isFullScreen != true else { return false }
+        if livePanelPhase != .open { livePanelPointerEntered = false }
+        livePanelHasFullscreenAdmission = explicitFullscreenCard
+        livePanelPhase = .open
+        return true
+    }
+    func releaseLivePanel() {
+        livePanelHasFullscreenAdmission = false
+        livePanelPointerEntered = false
+        if livePanelPhase != .hidden { livePanelPhase = .hidden }
+    }
+    func recordPhysicalEntryIntoLivePanel() {
+        guard livePanelPhase == .open, expanded, canExpandNotch else { return }
+        livePanelPointerEntered = true
+    }
+    var refreshSessionPresentation: (() -> Void)?
+    var changeSessionPresentation: ((SessionSurfaceMode) -> Void)?
+    var retrySessionActivity: (() -> Void)?
+    var openLivePanel: (() -> Void)?
+    var utilityIsVisible: (() -> Bool)?
+    private(set) var systemActivity: SessionLiveController?
+    func attachSystemActivity(_ controller: SessionLiveController) {
+        systemActivity = controller
+        sessionPresentation.attach(controller)
+    }
+    private var presentationDiagnostics: [String: Any] {
+        var facts = presentationPolicy?.diagnostics ?? [:]
+        facts["mode"] = sessionPresentation.mode.rawValue
+        // ActivityKit registration is not proof of the macOS surface being
+        // visible (for example, in fullscreen or under menu-bar overflow).
+        facts["native_active"] = systemActivity?.running ?? false
+        facts["native_registered"] = systemActivity.map { !$0.isSystemSurfaceClear } ?? false
+        facts["utility_visible"] = utilityIsVisible?() ?? sessionPresentation.utilityStatusItemVisible
+        return facts
+    }
+
+    var liveSessionCounts: LiveSessionCounts {
+        guard !paused else { return .init(working: 0, attention: 0) }
+        let filter = sessionFilter
+        // Widget content is not ordered by recency. Avoid sorting a potentially
+        // long session list or parsing filters again for each row on every tick.
+        return .project(store.sessions.values.lazy.filter {
+            LiveSessionCounts.includesStatus($0.status) && Self.isVisibleTask($0, filter: filter)
+        })
+    }
+    func revealLiveSessions() {
+        let counts = liveSessionCounts
+        search = ""
+        presentationPolicy?.noteActivity()
+        if counts.attention > 0 { selectAttention() }
+        else {
+            activeFilter = counts.working > 0 ? "В работе" : "Все"
+            selectTab(.sessions)
+        }
+    }
+
     var localAgentDisplayNames: [String: String] {
         defaults.dictionary(forKey: "localAgentDisplayNames.v1") as? [String: String] ?? [:]
     }
@@ -197,18 +322,21 @@ final class AppModel: ObservableObject {
         guard let key = appOwnedMessages[session.id], message == key else { return message }
         return L10n.tr(key)
     }
-    var filtered: [AgentSession] {
-        sessions.filter { s in
+    var filtered: [AgentSession] { filtered(sessions) }
+    private func filtered(_ visible: [AgentSession]) -> [AgentSession] {
+        visible.filter { s in
+            if showingAttention { return includesInAttention(s) }
             if attentionIdentity(s.id) != nil { return true }
-            let matchesFilter = activeFilter == "Все" || (activeFilter == "В работе" && s.status == .working) || (activeFilter == "Внимание" && [.approval, .waiting, .failed].contains(s.status)) || (activeFilter == "Готово" && s.status == .completed)
+            let matchesFilter = activeFilter == "Все" || (activeFilter == "В работе" && s.status == .working) || (activeFilter == "Готово" && s.status == .completed)
             let matchesSearch = search.isEmpty || "\(s.title) \(s.provider) \(s.projectPath ?? "")".localizedCaseInsensitiveContains(search)
             return matchesFilter && matchesSearch
         }
     }
-    var dominantStatus: AgentStatus {
+    var dominantStatus: AgentStatus { dominantStatus(in: sessions) }
+    func dominantStatus(in visible: [AgentSession]) -> AgentStatus {
         if serverError != nil { return .failed }
         for status: AgentStatus in [.approval, .waiting, .failed, .working, .completed] {
-            if sessions.contains(where: { $0.status == status }) { return status }
+            if visible.contains(where: { $0.status == status }) { return status }
         }
         return .idle
     }
@@ -225,23 +353,20 @@ final class AppModel: ObservableObject {
         if let hermes, localHermesGroupExpanded { profileGroups.append(hermes.profiles) }
         var detailRows: [[Int]] = []
         var fullWidthRows = connections.count + (hermes == nil ? 0 : 1)
-        var openGroups = 0
         for connection in connections where connectorExpanded(connection.id) {
-            openGroups += 1
             if let profiles = agentsByConnector[connection.id] { profileGroups.append(profiles) }
             else { fullWidthRows += 1 }
         }
         for group in applicationAgentGroups {
             fullWidthRows += 1
             if applicationGroupExpanded(group.host) {
-                openGroups += 1
                 if group.sessions.isEmpty { fullWidthRows += 1 }
                 else { detailRows.append(group.sessions.map(AgentPanelSession.rows)) }
             }
         }
-        if hermes != nil && localHermesGroupExpanded { openGroups += 1 }
-        // A disclosure can add native spacing around its content.
-        let chrome = headerHeight + agentsSectionHeight + 52 + CGFloat(openGroups * 4) + (serverError == nil ? 0 : 28)
+        // Group headers and rows are zero-spacing stacks. Reserve only the
+        // fixed manage button (36 pt) and the two outer insets (8 pt each).
+        let chrome = headerHeight + agentsSectionHeight + 52 + (serverError == nil ? 0 : 28)
         detailRows += profileGroups.map { profiles in
             profiles.flatMap { (sessionsByProfile[$0.id] ?? []).map(AgentPanelSession.rows) }
         }
@@ -253,33 +378,43 @@ final class AppModel: ObservableObject {
         if showAgents {
             return agentPanelContent.height(columns: agentPanelColumns)
         }
+        if showingHistory { return headerHeight + agentsSectionHeight + 420 }
         if showingAttention {
             let queue = visibleAttentionQueue
-            let requests = queue.requests.prefix(4).reduce(CGFloat(0)) { height, item in
-                let controls = interactions(for: item.id)
-                return height + 116 + controls.reduce(0) { $0 + 86 + CGFloat($1.questions.count * 38) }
-            }
-            return headerHeight + agentsSectionHeight + 45 + (attentionGroup == nil ? 0 : 34) +
-                (queue.count == 0 ? 76 : requests + CGFloat(queue.errors.prefix(4).count * 106 +
-                    queue.ssh.prefix(4).count * 60 + queue.rex.prefix(6).count * 64))
+            let items = attentionItems(in: queue)
+            let current = items.first { $0.id == selectedAttention } ?? items.first
+            let request = current?.request
+            let long = (request?.questions.count ?? 0) > 1 || (request?.questions.first?.options.count ?? 0) > 3 ||
+                (request?.detail.count ?? 0) > 240 || (request?.questions.first?.title.count ?? 0) > 140
+            let content: CGFloat
+            if long || request == nil { content = 450 }
+            else if items.count > 1 { content = 302 }
+            else if request?.isApproval == true { content = 235 }
+            else { content = 302 }
+            let other = CGFloat(queue.rex.count + queue.ssh.count) * 64
+            return headerHeight + agentsSectionHeight + (attentionGroup == nil ? 0 : 34) +
+                (items.isEmpty ? max(80, other) : content + min(68, other))
         }
-        if showingHistory { return headerHeight + agentsSectionHeight + 420 }
+        let sessions = self.sessions
         if sessions.isEmpty { return headerHeight + (quiet ? 204 : 180) + agentsSectionHeight }
         let filters: CGFloat = 38
         let searchHeight: CGFloat = sessions.count > 3 || !search.isEmpty ? 44 : 0
         let footer: CGFloat = quiet || sessions.contains(where: { $0.status == .completed || $0.status == .failed }) ? 32 : 0
-        let cards = filtered.prefix(4).reduce(0.0) { height, session in
+        let visible = filtered(sessions).prefix(4)
+        let cards = visible.reduce(0.0) { height, session in
+            if let measured = measuredSessionHeights[session.id] { return height + measured }
             let estimate = SessionCardContent(session: session, displayTitle: displayTitle(session),
                 displayMessage: session.lastMessage.map { displayMessage(session, $0) })
                 .estimatedCollapsedHeight(fontSize: defaults.double(forKey: "fontSize"),
                                           showActivity: defaults.bool(forKey: "showActivity"),
                                           showModel: defaults.bool(forKey: "showModel"),
                                           showReasoning: defaults.bool(forKey: "showReasoning"))
-            return height + (measuredSessionHeights[session.id] ??
-                            (estimate + (selectedID == session.id || pending[session.id] != nil ? 100 : 0))) + 2
+            return height + estimate + (selectedID == session.id || pending[session.id] != nil ? 100 : 0)
         }
-        return headerHeight + 14 + filters + searchHeight + footer + agentsSectionHeight + (filtered.isEmpty ? 78 : cards)
+        let stack = visible.isEmpty ? 78 : cards + 2 + CGFloat(visible.count - 1) * Self.cardSpacing
+        return headerHeight + 14 + filters + searchHeight + footer + agentsSectionHeight + stack
     }
+    static let cardSpacing: CGFloat = 5
 
     func panelHeight(limitedTo maximum: CGFloat) -> CGFloat {
         min(maximum, desiredPanelHeight)
@@ -291,7 +426,7 @@ final class AppModel: ObservableObject {
 
     func selectTab(_ value: IslandTab) {
         tab = value
-        if value == .sessions && activeFilter == "Внимание" { activeFilter = "Все" }
+        if activeFilter == "Внимание" { activeFilter = "Все" }
         setExpanded(true, preferAttention: false)
         onLayout?()
     }
@@ -305,6 +440,7 @@ final class AppModel: ObservableObject {
     private func showAttention(group: AgentGroupID? = nil) {
         if attentionGroup != group {
             attentionGroup = group
+            selectedAttention = nil
             selectedID = nil
         }
         showAgents = false
@@ -342,8 +478,39 @@ final class AppModel: ObservableObject {
         if showingHistory { history.back() }
         onLayout?()
     }
+    var sessionFilters: [String] {
+        attentionCount > 0 ? ["Все", "В работе", "Внимание", "Готово", "history.title"] :
+            ["Все", "В работе", "Готово", "history.title"]
+    }
+    private func openAttentionIfIdle() {
+        guard !showingAttention else { return }
+        let idle = !expanded || (expansionOrigin == .automatic && !pointerInside)
+        if (tab == .sessions && showingHistory) || (idle && search.isEmpty) { showAttention() }
+    }
+    private func closeEmptyAttention() {
+        guard showingAttention || selectedAttention != nil, visibleAttentionQueue.count == 0 else { return }
+        if let selection = selectedAttention {
+            selectedAttention = nil
+            if showingAttention && selectedID == selection.sessionID {
+                selectedID = nil
+                requestBrowseSessionID = nil
+            }
+        }
+        if showingAttention {
+            activeFilter = filterBeforeAttention ?? "Все"
+            resumeAutoDismiss()
+        }
+    }
     var showingHistory: Bool { activeFilter == "history.title" }
     var showingAttention: Bool { tab == .sessions && activeFilter == "Внимание" }
+
+    // Provider approval handlers can set selectedID automatically. Do not
+    // mount an archive or surface old prompts on an ambient hover/reveal.
+    func canBrowseSessionRequests(sessionID: String) -> Bool {
+        expanded && expansionOrigin == .manual && tab == .sessions && !showingHistory &&
+            selectedID == sessionID && requestBrowseSessionID == sessionID &&
+            pending[sessionID] == nil && codexInteractions[sessionID]?.isEmpty != false
+    }
 
     func measureSessionCards(_ values: [String: CGFloat]) {
         let valid = values.filter { store.sessions[$0.key] != nil && $0.value.isFinite && (30...10000).contains($0.value) }
@@ -352,6 +519,21 @@ final class AppModel: ObservableObject {
         measuredSessionHeights.merge(valid) { _, new in new }
         onLayout?()
     }
+    private var failedSSH: [AttentionSSHItem] {
+        remoteConnections.connections.compactMap { connection in
+            AttentionSSHItem(id: connection.id, name: connection.displayName, state: remoteConnections.state(connection.id))
+        }
+    }
+
+    // Only Codex reports passive waits that can also be reconciled from
+    // the local thread. Hermes and Pi need an explicit observed request.
+    private func includesInAttention(_ session: AgentSession) -> Bool {
+        guard session.needsAttention else { return false }
+        if session.status == .failed || session.provider == "codex" { return true }
+        if let pending = pending[session.id], pending.expiresAt > ProcessInfo.processInfo.systemUptime { return true }
+        return observedAttention[session.id]?.ownsResponse == false
+    }
+
     var attentionQueue: AttentionQueue {
         let now = Date()
         let uptime = ProcessInfo.processInfo.systemUptime
@@ -361,9 +543,8 @@ final class AppModel: ObservableObject {
         let connectorNames = Dictionary(uniqueKeysWithValues: remoteConnections.connections.map { ($0.id, $0.displayName) })
         var requests: [AttentionSessionItem] = []
         var errors: [AttentionSessionItem] = []
-        for session in sessions {
+        for session in sessions where includesInAttention(session) {
             let timing = attentionTiming(session, now: now, uptime: uptime)
-            guard timing != nil || session.status == .failed else { continue }
             let identity = AgentConnection.identity(for: session)
             let profile = profiles[identity]
             let observedOrigin = connectionReceipts[identity]?.origin
@@ -375,12 +556,9 @@ final class AppModel: ObservableObject {
             let item = AttentionSessionItem(session: session, profileName: name, machineName: machine,
                                             group: agentGroup(for: session, byProfile: groups),
                                             waitingSince: timing?.start, deadline: timing?.deadline)
-            if timing != nil { requests.append(item) } else { errors.append(item) }
+            if session.status == .failed { errors.append(item) } else { requests.append(item) }
         }
-        let ssh = remoteConnections.connections.compactMap { connection -> AttentionSSHItem? in
-            AttentionSSHItem(id: connection.id, name: connection.displayName, state: remoteConnections.state(connection.id))
-        }
-        return AttentionQueue(requests: AttentionSessionItem.prioritized(requests, at: now), errors: errors, ssh: ssh,
+        return AttentionQueue(requests: AttentionSessionItem.prioritized(requests, at: now), errors: errors, ssh: failedSSH,
                               rex: rexAttentionRows)
     }
 
@@ -391,13 +569,11 @@ final class AppModel: ObservableObject {
 
     var agentGroupCounts: [AgentGroupID: AgentGroupCounts] {
         let groups = groupsByProfile(agents)
-        let now = Date()
-        let uptime = ProcessInfo.processInfo.systemUptime
         let grouped = Dictionary(grouping: sessions) { agentGroup(for: $0, byProfile: groups) }
         var result: [AgentGroupID: AgentGroupCounts] = [:]
         for (key, sessions) in grouped {
             guard let group = key else { continue }
-            let waiting = Set(sessions.filter { attentionTiming($0, now: now, uptime: uptime) != nil }.map(\.id))
+            let waiting = Set(sessions.filter { $0.status != .failed && includesInAttention($0) }.map(\.id))
             var counts = AgentGroupCounts(waiting: waiting.count)
             for session in AgentPanelSession.roots(sessions) where !waiting.contains(session.id) {
                 if session.status == .working || session.tasks.contains(where: { $0.status == .working }) ||
@@ -421,12 +597,10 @@ final class AppModel: ObservableObject {
     private var rexAttentionRows: [RexAttentionItem] {
         guard !paused, !rexAttention.isEmpty else { return [] }
         let canonical = sessions
-        let now = Date()
-        let uptime = ProcessInfo.processInfo.systemUptime
         return rexAttention.filter { item in
             !canonical.contains { session in
                 guard item.matches(session, in: applicationSessionHosts[session.id].map(AgentGroupID.application)) else { return false }
-                return item.state == .error ? session.status == .failed : attentionTiming(session, now: now, uptime: uptime) != nil
+                return item.state == .error ? session.status == .failed : session.status != .failed && includesInAttention(session)
             }
         }
     }
@@ -436,6 +610,7 @@ final class AppModel: ObservableObject {
         guard current != rexAttention else { return }
         let prior = Set(rexAttention.map(\.id))
         rexAttention = current
+        closeEmptyAttention()
         let newRequest = rexAttentionRows.contains { $0.state == .blocked && !prior.contains($0.id) }
         if newRequest, !quiet, defaults.bool(forKey: "autoExpand"), defaults.bool(forKey: "attentionReveal"),
            presentationPolicy?.canAutomaticallyReveal(for: nil) ?? true {
@@ -475,12 +650,30 @@ final class AppModel: ObservableObject {
         return (observed.startedAt, nil)
     }
 
-    var attentionCount: Int { attentionQueue.count }
+    func hasWaitingItems(in visible: [AgentSession]) -> Bool {
+        visible.contains { $0.status != .failed && includesInAttention($0) } ||
+            rexAttentionRows.contains { $0.state == .blocked }
+    }
+
+    var attentionCount: Int { attentionCount(in: sessions) }
+    func attentionCount(in visible: [AgentSession]) -> Int {
+        visible.reduce(rexAttentionRows.count + failedSSH.count) { total, session in
+            guard includesInAttention(session) else { return total }
+            return total + max(1, interactions(for: session.id).count + expiredQuestions(for: session).count)
+        }
+    }
     var workingCount: Int { sessions.filter { $0.status == .working }.count }
     var presentationState: IslandPresentationState {
-        IslandPresentationState(hasSessions: !sessions.isEmpty, hasWorkingSessions: workingCount > 0,
+        let filter = sessionFilter
+        var any = false, working = false
+        for session in store.sessions.values where Self.isVisibleTask(session, filter: filter) {
+            any = true
+            if session.status == .working { working = true; break }
+        }
+        return IslandPresentationState(hasSessions: any, hasWorkingSessions: working,
             hasPendingRequest: !pending.isEmpty || !codexInteractions.isEmpty, pointerInside: pointerInside,
-            isExpanded: expanded, keepOpen: defaults.bool(forKey: "keepOpen"))
+            isExpanded: expanded, keepOpen: defaults.bool(forKey: "keepOpen"),
+            admitsNativeFullscreenSessions: livePanelAdmittedInFullscreen || menuFullscreenDisplayID != nil)
     }
     var showHover: Bool { defaults.object(forKey: "hoverExpand") as? Bool ?? true }
     var quiet: Bool { defaults.bool(forKey: "quiet") }
@@ -492,14 +685,13 @@ final class AppModel: ObservableObject {
         self.localProfileRegistry = localProfileRegistry
         self.localHermesGroupExpanded = defaults.object(forKey: "localHermesGroupExpanded.v2") as? Bool ?? true
         self.expandedApplicationHosts = defaults.dictionary(forKey: "expandedApplicationHosts.v1") as? [String: Bool] ?? [:]
+        self.sessionPresentation = SessionPresentation(defaults: defaults)
         self.quota = CodexQuotaController(defaults: defaults)
         self.remoteConnections = RemoteConnectionManager(defaults: defaults)
         self.soundPlayer = soundPlayer ?? EventSoundPlayer(defaults: defaults)
         self.history = HistoryController(policy: HistoryPolicy(defaults: defaults))
-        usageSubscription = usage.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
-        historySubscription = history.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         remoteSubscription = remoteConnections.objectWillChange.sink { [weak self] _ in
-            Task { @MainActor in self?.revision += 1; self?.onLayout?() }
+            Task { @MainActor in self?.closeEmptyAttention(); self?.revision += 1; self?.onLayout?() }
         }
         remoteConnections.onEvent = { [weak self] data, connectorID, reply in
             guard let self else { reply(nil); return }
@@ -559,10 +751,12 @@ final class AppModel: ObservableObject {
     }
 
     func refreshCodexObserver() {
-        guard defaults.bool(forKey: "codexAutoDetect") else { codexObserver?.stop(); codexInteractions.removeAll(); return }
+        guard defaults.bool(forKey: "codexAutoDetect") else { codexObserver?.stop(); codexInteractions.removeAll(); localCodex.removeAll(); return }
         if codexObserver == nil {
             codexObserver = CodexSessionObserver(onHistory: { [weak self] event in
                 Task { @MainActor in self?.recordHistoryContent(event) }
+            }, onLocal: { [weak self] sessions, bootstrap in
+                Task { @MainActor in self?.receiveLocalSessions(sessions, bootstrap: bootstrap) }
             }, onInteractions: { [weak self] id, requests in
                 Task { @MainActor in self?.receiveCodexInteractions(id, requests: requests) }
             }) { [weak self] event, bootstrap in
@@ -637,6 +831,7 @@ final class AppModel: ObservableObject {
                         "attention_group": (showingAttention ? attentionGroup?.key : nil) as Any? ?? NSNull(),
                         "rex_attention": rexAttentionRows.map { ["block_id": $0.block.block, "state": $0.state.rawValue] },
                         "active_filter": activeFilter, "tab": showingAttention ? "attention" : tab.rawValue,
+                        "attention_count": attentionCount, "working_count": workingCount,
                         "agents": agents.map { ["id": $0.id, "provider": $0.provider, "name": $0.name, "state": $0.state.rawValue,
                             "activity": $0.activity.rawValue, "active_task_count": $0.activeTaskCount,
                             "remote": $0.connectorID != nil || connectionReceipts[$0.id]?.origin.isRemote == true,
@@ -644,12 +839,13 @@ final class AppModel: ObservableObject {
                         "remote_connections": remoteConnections.connections.map { ["id": $0.id.uuidString, "name": $0.displayName,
                             "status": remoteConnections.state($0.id).statusName] },
                         "expanded": expanded, "expansion_history": expansionHistory,
-                        "presentation": presentationPolicy?.diagnostics ?? [:],
+                        "presentation": presentationDiagnostics,
                         "providers": providerReceipts.mapValues { $0.timeIntervalSince1970 },
                         "sessions": sessions.map { ["id": $0.id, "provider": $0.provider, "status": $0.status.rawValue,
                             "connection_id": $0.connectionID as Any? ?? NSNull(),
                             "host_application": applicationSessionHosts[$0.id]?.rawValue as Any? ?? NSNull(),
                             "subagents": $0.subagents.map { ["id": $0.id, "name": $0.name, "status": $0.status.rawValue] }, "turn_id": $0.turnID as Any? ?? NSNull(),
+                            "reasoning_effort": displayEffort($0) as Any? ?? NSNull(),
                             "last_event_at": $0.lastEventAt.timeIntervalSince1970,
                             "last_sequence": $0.lastSequence as Any? ?? NSNull(), "current_tool": $0.currentTool as Any? ?? NSNull()] }]))
             return
@@ -669,6 +865,9 @@ final class AppModel: ObservableObject {
             }
             let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
             let waitingForReply = raw["await_response"] as? Bool == true
+            // The request editor reads its full preview directly from raw. Never
+            // carry it over into the session's last message or tool timeline.
+            if waitingForReply { event.message = nil }
             if event.provider == "codex", !waitingForReply, raw["codex_hook_transcriptless"] as? Bool == true {
                 // Internal memory turns send a prompt hook but Codex excludes
                 // them from user Stop hooks and does not persist a rollout.
@@ -681,18 +880,27 @@ final class AppModel: ObservableObject {
                     return
                 }
             }
-            // Tool hooks continue during asynchronous questions. Only the
-            // authoritative Desktop stream may resolve a displayed request.
-            if event.provider == "codex", let request = codexInteractions[event.sessionID]?.first,
+            if event.provider == "codex", event.connectionID == nil, event.id?.hasPrefix("codex-hook-") == true,
+               raw["codex_hook_transcriptless"] as? Bool != true, event.kind == .working || event.kind == .toolStarted {
+                codexObserver?.markHookObserved(sessionID: event.sessionID)
+            }
+            // Background tools can continue while an async question is open.
+            var inheritedAttention = false
+            if event.provider == "codex", !waitingForReply, event.id?.hasPrefix("interaction-submitted:") != true,
+               let request = codexInteractions[event.sessionID]?.first,
                request.expiresAt > ProcessInfo.processInfo.systemUptime,
-               ![.completed, .failed, .sessionEnded].contains(event.kind) {
+               request.turnID == event.turnID || event.turnID == nil,
+               [.working, .toolStarted, .toolFinished, .toolFailed, .waiting, .approvalRequested].contains(event.kind) {
                 event.kind = request.isApproval ? .approvalRequested : .waiting
                 event.attentionRequestID = request.id
             } else if event.provider == "codex", event.id?.hasPrefix("desktop-stream:") != true,
+                      event.id?.hasPrefix("local-state:") != true,
+                      event.turnID == nil || event.turnID == store.sessions[event.sessionID]?.turnID,
                       [.working, .toolStarted, .toolFinished, .toolFailed].contains(event.kind),
                       let attention = attentionIdentity(event.sessionID) {
                 event.kind = store.sessions[event.sessionID]?.status == .approval ? .approvalRequested : .waiting
                 event.attentionRequestID = attention
+                inheritedAttention = true
             }
             if event.provider.lowercased() == "pi", event.id?.hasPrefix("pi-file:") != true {
                 piObserver?.markHookObserved(sessionID: event.sessionID)
@@ -717,6 +925,7 @@ final class AppModel: ObservableObject {
                 event.message = nil
                 event.approvalID = request.requestID
             }
+            if preservesPending || inheritedAttention { event.toolName = store.sessions[event.sessionID]?.currentTool }
             if event.kind == .agentPresence {
                 guard !waitingForReply else { reply(json(["ok": false, "error": "invalid_presence"])); return }
                 presenceNow = Date()
@@ -757,9 +966,10 @@ final class AppModel: ObservableObject {
                       timeout.isFinite, (0.1...110).contains(timeout) else {
                     reply(json(["ok": false, "decision": "invalid_request", "request_id": rid])); return
                 }
-                guard pending[event.sessionID] != nil || pending.count < 8 else {
+                guard pending[event.sessionID] != nil || pending.count < AgentInteraction.maximumPending else {
                     reply(json(["ok": false, "decision": "busy", "request_id": rid])); return
                 }
+                event.approvalID = event.approvalID ?? rid
             }
             let oldStatus = store.sessions[event.sessionID]?.status
             let oldAttention = attentionIdentity(event.sessionID)
@@ -769,7 +979,11 @@ final class AppModel: ObservableObject {
             let disposition = nextStore.apply(event)
             receivedCount += 1
             guard disposition != .invalid else { reply(json(["ok": false, "error": "session_provider_conflict"])); return }
-            if disposition == .applied, codexServiceSessions.hides(event) {
+            guard disposition == .applied else {
+                reply(json(["ok": true, "disposition": String(describing: disposition)]))
+                return
+            }
+            if codexServiceSessions.hides(event) {
                 // Native source classifies the whole session, including a card
                 // discovered before provenance arrived. Prompt-only suggestions
                 // can instead be a background turn reusing a genuine user task.
@@ -777,90 +991,93 @@ final class AppModel: ObservableObject {
                     (previous?.firstPrompt.map { !CodexServiceSessionFilter.isSuggestionRequest($0) } ?? false)
                 if !hasUserTask {
                     dismiss(event.sessionID)
-                    activity[event.sessionID] = nil
-                    measuredSessionHeights[event.sessionID] = nil
                 }
                 reply(json(["ok": !waitingForReply, "disposition": "filtered", "decision": "filtered",
                             "request_id": raw["request_id"] as? String ?? ""]))
                 return
             }
-            if disposition == .applied, sessionFilter.hides(path: event.projectPath ?? previous?.projectPath, firstPrompt: previous?.firstPrompt ?? event.firstPrompt) {
+            if sessionFilter.hides(path: event.projectPath ?? previous?.projectPath, firstPrompt: previous?.firstPrompt ?? event.firstPrompt) {
                 dismiss(event.sessionID)
                 reply(json(["ok": !waitingForReply, "disposition": "filtered", "decision": "filtered", "request_id": raw["request_id"] as? String ?? ""]))
                 return
             }
+            if previous == nil, store.sessions.count == store.maximumSessions {
+                for id in store.sessions.keys where nextStore.sessions[id] == nil { forgetCard(id) }
+            }
             store = nextStore
-            if disposition == .applied, event.kind != .agentPresence, origin == .local, !connectionOrigin.isRemote,
+            if event.kind != .agentPresence, origin == .local, !connectionOrigin.isRemote,
                let host = AgentHostApplication.identify(event.terminalBundleID) {
                 noteApplicationHost(host, sessionID: event.sessionID, at: event.timestamp)
                 if let child = event.subagent?.sessionID { noteApplicationHost(host, sessionID: child, at: event.timestamp) }
             }
-            if disposition == .applied {
-                usage.record(event)
-                if !suppressPresentation, !waitingForReply, !preservesPending,
-                   let session = store.sessions[event.sessionID] {
-                    history.record(event, session: session)
+            if let request = codexInteractions[event.sessionID]?.first,
+               [.completed, .failed, .sessionEnded].contains(event.kind) ||
+                (event.kind == .working && event.turnID != nil && request.turnID != event.turnID) {
+                codexInteractions[event.sessionID] = nil
+            }
+            usage.record(event)
+            if !suppressPresentation, !waitingForReply, !preservesPending,
+               let session = store.sessions[event.sessionID] {
+                history.record(event, session: session)
+            }
+            if !suppressPresentation {
+                presenceNow = Date()
+                providerReceipts[event.provider.lowercased()] = presenceNow
+                if event.connectionID == nil { legacyProviderReceipts[event.provider] = presenceNow }
+                _ = noteConnection(event, at: presenceNow, origin: connectionOrigin)
+            }
+            if store.sessions[event.sessionID] != nil, let item = SessionActivity(event) {
+                var history = activity[event.sessionID] ?? []
+                if history.last?.kind != item.kind || history.last?.turnID != item.turnID ||
+                    history.last?.tool != item.tool || history.last?.message != item.message {
+                    history.append(item)
+                    activity[event.sessionID] = Array(history.suffix(12))
                 }
-                if !suppressPresentation {
-                    presenceNow = Date()
-                    providerReceipts[event.provider.lowercased()] = presenceNow
-                    if event.connectionID == nil { legacyProviderReceipts[event.provider] = presenceNow }
-                    _ = noteConnection(event, at: presenceNow, origin: connectionOrigin)
-                }
-                if let item = SessionActivity(event) {
-                    var history = activity[event.sessionID] ?? []
-                    if history.last?.kind != item.kind || history.last?.tool != item.tool || history.last?.message != item.message {
-                        history.append(item)
-                        activity[event.sessionID] = Array(history.suffix(12))
-                    }
-                }
-                activity = activity.filter { store.sessions[$0.key] != nil }
             }
             if raw["title"] != nil { appOwnedTitles[event.sessionID] = nil }
             if raw["message"] != nil { appOwnedMessages[event.sessionID] = nil }
             let supersedesDecision: Set<AgentEventKind> = [.sessionStarted, .working, .toolStarted, .toolFinished, .toolFailed, .waiting, .approvalRequested, .completed, .failed, .sessionEnded]
-            if disposition == .applied && !preservesPending && supersedesDecision.contains(event.kind) { cancelRequest(event.sessionID) }
-            if waitingForReply && disposition == .applied && [.approval, .waiting].contains(store.sessions[event.sessionID]?.status ?? .idle), let rid = raw["request_id"] as? String, !rid.isEmpty, rid.count <= 160 {
-                guard pending.count < 8 else { reply(json(["ok": false, "decision": "busy", "request_id": rid])); return }
+            if !preservesPending && supersedesDecision.contains(event.kind) { cancelRequest(event.sessionID) }
+            if waitingForReply && [.approval, .waiting].contains(store.sessions[event.sessionID]?.status ?? .idle), let rid = raw["request_id"] as? String, !rid.isEmpty, rid.count <= 160 {
                 let requestedTimeout = raw["response_timeout"] as? Double ?? 60
                 guard requestedTimeout.isFinite, (0.1...110).contains(requestedTimeout) else { reply(json(["ok": false, "decision": "invalid_timeout", "request_id": rid])); return }
                 let receivedAt = previousPending.flatMap { $0.requestID == rid ? $0.receivedAt : nil } ?? Date()
                 pending[event.sessionID] = PendingRequest(expiresAt: ProcessInfo.processInfo.systemUptime + requestedTimeout, sessionID: event.sessionID, requestID: rid, message: raw["message"] as? String ?? raw["prompt"] as? String ?? "Агент ожидает ответа", messageIsAppOwned: raw["message"] == nil && raw["prompt"] == nil, question: raw["question"] as? Bool == true, receivedAt: receivedAt, reply: reply)
             } else { reply(json(["ok": true, "disposition": String(describing: disposition)])) }
-            if disposition == .applied, let status = store.sessions[event.sessionID]?.status, ![.approval, .waiting].contains(status) { cancelRequest(event.sessionID) }
-            if disposition == .applied { presentationPolicy?.noteActivity() }
+            if let status = store.sessions[event.sessionID]?.status, ![.approval, .waiting].contains(status) { cancelRequest(event.sessionID) }
+            // onLayout refreshes the policy synchronously after the event.
+            presentationPolicy?.noteActivity(refreshImmediately: onLayout == nil)
             let newStatus = store.sessions[event.sessionID]?.status
-            if disposition == .applied {
-                // Requests need an identity. Generic waiting/approval statuses
-                // may come from snapshots rather than a pending user decision.
-                let reportedID = event.attentionRequestID
-                if let id = reportedID, newStatus == .approval || newStatus == .waiting {
-                    let previous = observedAttention[event.sessionID].flatMap { $0.id == id ? $0 : nil }
-                    let native = waitingForReply || codexInteractions[event.sessionID]?.contains(where: { $0.id == id }) == true
-                    observedAttention[event.sessionID] = ObservedAttention(id: id, startedAt: previous?.startedAt ?? Date(),
-                        seenAt: ProcessInfo.processInfo.systemUptime, ownsResponse: native || previous?.ownsResponse == true)
-                } else if event.id?.hasPrefix("desktop-stream:") == true ||
-                            (event.provider != "codex" && event.kind == .working) ||
-                            [.sessionStarted, .completed, .failed, .sessionEnded].contains(event.kind) {
-                    observedAttention[event.sessionID] = nil
-                }
-                let newAttention = attentionIdentity(event.sessionID)
-                if !suppressPresentation, let status = newStatus,
-                   oldStatus != newStatus || oldAttention != newAttention || reportedID != previousObservedAttention {
-                    reminders.update(id: event.sessionID, status: status, now: ProcessInfo.processInfo.systemUptime,
-                        delay: defaults.double(forKey: "followupMinutes") * 60, includeCompleted: defaults.bool(forKey: "followupCompleted"))
-                    let repeatedObservation = reportedID != nil && reportedID == previousObservedAttention
-                    let needsAnswer = newAttention != nil && !repeatedObservation && defaults.bool(forKey: "attentionReveal")
-                    let completed = status == .completed && oldStatus != status && defaults.bool(forKey: "completionReveal")
-                    if (needsAnswer || completed), !quiet, defaults.bool(forKey: "autoExpand"),
-                       presentationPolicy?.canAutomaticallyReveal(for: store.sessions[event.sessionID]) ?? true {
-                        if needsAnswer && (!expanded || expansionOrigin == .automatic) { showAttention() }
-                        reveal(reason: needsAnswer ? "response-needed" : "completed")
-                    }
-                }
-                if oldAttention != nil, newAttention == nil { resumeAutoDismiss() }
+            // Repeated observations keep the original wait time. A tool event
+            // inheriting a pending question must not renew its visibility lease.
+            if let id = event.attentionRequestID, !inheritedAttention,
+               newStatus == .approval || newStatus == .waiting {
+                let previous = observedAttention[event.sessionID].flatMap { $0.id == id ? $0 : nil }
+                let native = waitingForReply || codexInteractions[event.sessionID]?.contains(where: { $0.id == id }) == true
+                observedAttention[event.sessionID] = ObservedAttention(id: id, startedAt: previous?.startedAt ?? Date(),
+                    seenAt: ProcessInfo.processInfo.systemUptime, ownsResponse: native || previous?.ownsResponse == true)
+            } else if event.id?.hasPrefix("desktop-stream:") == true || event.id?.hasPrefix("local-state:") == true ||
+                        (event.provider != "codex" && event.kind == .working) ||
+                        [.sessionStarted, .completed, .failed, .sessionEnded].contains(event.kind) {
+                observedAttention[event.sessionID] = nil
             }
-            if disposition == .applied, let status = newStatus,
+            let newAttention = attentionIdentity(event.sessionID)
+            if !suppressPresentation, let status = newStatus,
+               oldStatus != newStatus || oldAttention != newAttention || event.attentionRequestID != previousObservedAttention {
+                reminders.update(id: event.sessionID, status: status, now: ProcessInfo.processInfo.systemUptime,
+                    delay: defaults.double(forKey: "followupMinutes") * 60, includeCompleted: defaults.bool(forKey: "followupCompleted"))
+                let repeatedObservation = event.attentionRequestID != nil && event.attentionRequestID == previousObservedAttention
+                let needsAnswer = newAttention != nil && !repeatedObservation && defaults.bool(forKey: "attentionReveal")
+                let completed = status == .completed && oldStatus != status && defaults.bool(forKey: "completionReveal")
+                if (needsAnswer || completed), !quiet, defaults.bool(forKey: "autoExpand"),
+                   presentationPolicy?.canAutomaticallyReveal(for: store.sessions[event.sessionID]) ?? true {
+                    if needsAnswer { openAttentionIfIdle() }
+                    reveal(reason: needsAnswer ? "response-needed" : "completed")
+                }
+            }
+            closeEmptyAttention()
+            if oldAttention != nil, newAttention == nil { resumeAutoDismiss() }
+            if let status = newStatus,
                let cue = sessionSounds.consume(event, status: status, restoring: suppressPresentation) {
                 soundPlayer.play(cue: cue, sessionID: event.sessionID,
                     enabled: defaults.bool(forKey: "sound"), quiet: quiet,
@@ -927,18 +1144,30 @@ final class AppModel: ObservableObject {
     }
 
     func tick(at monotonicNow: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        defer { refreshSessionPresentation?() }
         var changed = false
-        let visibleBefore = sessions.map { $0.id }
         if monitorsLocalProfiles && monotonicNow >= nextLocalProfileScan { refreshLocalProfiles() }
         if monitorsLocalProfiles { pollRexAttention(at: monotonicNow) }
+        let ordered = store.orderedSessions
+        let before = visibleSessions(in: ordered)
         let now = Date()
-        let currentAgents = AgentConnection.project(detected: detectedHarnesses, sessions: store.orderedSessions,
-            receipts: legacyProviderReceipts, running: runningAgentProviders, now: now, connections: connectionReceipts,
-            configurations: remoteConnections.agentConfigurations(for: connectionReceipts), localDisplayNames: localAgentDisplayNames, localProfiles: localHermesProfiles)
-        if currentAgents != agents { presenceNow = now }
-        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let foreground = Set(sessions.filter { $0.terminalBundleID != nil && $0.terminalBundleID == frontBundle }.map(\.id))
-        let due = reminders.due(now: monotonicNow, states: Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0.status) }), foregroundIDs: defaults.bool(forKey: "suppressWhenTargetAppFrontmost") ? foreground : [])
+        let configurations = remoteConnections.agentConfigurations(for: connectionReceipts)
+        func agents(at date: Date) -> [AgentConnection] {
+            AgentConnection.project(detected: detectedHarnesses, sessions: ordered,
+                receipts: legacyProviderReceipts, running: runningAgentProviders, now: date,
+                connections: connectionReceipts, configurations: configurations,
+                localDisplayNames: localAgentDisplayNames, localProfiles: localHermesProfiles)
+        }
+        if agents(at: now) != agents(at: presenceNow) { presenceNow = now }
+        let foreground: Set<String>
+        if defaults.bool(forKey: "suppressWhenTargetAppFrontmost"),
+           let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
+            foreground = Set(before.lazy.filter { $0.terminalBundleID == frontBundle }.map(\.id))
+        } else {
+            foreground = []
+        }
+        let due = reminders.due(now: monotonicNow,
+            states: Dictionary(uniqueKeysWithValues: before.map { ($0.id, $0.status) }), foregroundIDs: foreground)
         let eligibleReminder = due.contains { id in
             guard let session = store.sessions[id] else { return false }
             let enabled = session.status == .completed
@@ -949,8 +1178,11 @@ final class AppModel: ObservableObject {
         }
         if !quiet && !expanded && defaults.bool(forKey: "autoExpand") && defaults.double(forKey: "followupMinutes") > 0 && eligibleReminder { presentationPolicy?.noteActivity(); reveal(reason: "reminder") }
         for (id, request) in pending where monotonicNow >= request.expiresAt {
-            request.reply(json(["ok": false, "decision": "timeout", "request_id": request.requestID]))
-            pending.removeValue(forKey: id)
+            expireRequest(id, expectedToken: request.token)
+            changed = true
+        }
+        for (id, requests) in codexInteractions where requests.contains(where: { $0.expiresAt <= monotonicNow }) {
+            receiveCodexInteractions(id, requests: requests.filter { $0.expiresAt > monotonicNow })
             changed = true
         }
         // Retain identity after its freshness lease so a delayed heartbeat of
@@ -964,12 +1196,20 @@ final class AppModel: ObservableObject {
         var nextStore = store
         let expired = timeout > 0 ? nextStore.expireStaleSessions(now: now, timeout: Double(timeout) * 60) : []
         let pruned = nextStore.pruneSessions(now: now, retention: 24 * 60 * 60)
-        if !expired.isEmpty || !pruned.isEmpty {
+        let changedStore = !expired.isEmpty || !pruned.isEmpty
+        if changedStore {
             store = nextStore
             for id in expired { cancelRequest(id) }
+            for id in pruned { forgetCard(id) }
+            closeEmptyAttention()
         }
-        if let selectedID, !sessions.contains(where: { $0.id == selectedID }) { self.selectedID = nil; changed = true }
-        if changed || visibleBefore != sessions.map({ $0.id }) { revision += 1; onLayout?() }
+        let after = changedStore ? sessions : before
+        if let selectedID, !after.contains(where: { $0.id == selectedID }) {
+            self.selectedID = nil
+            requestBrowseSessionID = nil
+            changed = true
+        }
+        if changed || (changedStore && before.map(\.id) != after.map(\.id)) { revision += 1; onLayout?() }
     }
 
     private func pollRexAttention(at now: TimeInterval) {
@@ -994,34 +1234,68 @@ final class AppModel: ObservableObject {
 
     func respond(_ id: String, expectedToken: String, decision: String, answer: String? = nil) {
         guard let request = pending[id], request.token == expectedToken else { return }
-        guard ProcessInfo.processInfo.systemUptime < request.expiresAt else { cancelRequest(id); return }
+        guard ProcessInfo.processInfo.systemUptime < request.expiresAt else { expireRequest(id, expectedToken: expectedToken); return }
         guard [.approval, .waiting].contains(store.sessions[id]?.status ?? .idle) else { cancelRequest(id); return }
-        guard ["allow", "deny", "answer"].contains(decision) else { return }
+        guard decision == "deny" || (decision == "allow" && !request.question) ||
+              (decision == "answer" && request.question && answer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false &&
+               (answer?.utf8.count ?? 0) <= 12000) else { return }
         pending.removeValue(forKey: id)
         var response: [String: Any] = ["ok": true, "decision": decision, "request_id": request.requestID]
         if let answer { response["answer"] = answer }
-        request.reply(json(response))
         observedAttention[id] = nil
         let messageKey = decision == "deny" ? "Вы отклонили действие" : decision == "answer" ? "Вы выбрали ответ. Ожидаем событие агента." : "Вы разрешили этот запрос. Ожидаем событие агента."
-        inject(["event": "waiting", "session_id": id, "provider": store.sessions[id]?.provider ?? "custom",
-                "id": "interaction-submitted:\(request.token)", "message": messageKey], appOwnedMessageKey: messageKey)
+        if !restoreIndependentQuestion(id) {
+            inject(["event": "waiting", "session_id": id, "provider": store.sessions[id]?.provider ?? "custom",
+                    "id": "interaction-submitted:\(request.token)", "message": messageKey], appOwnedMessageKey: messageKey)
+        }
+        request.reply(json(response))
         resumeAutoDismiss()
+    }
+    private func expireRequest(_ id: String, expectedToken: String) {
+        guard let request = pending[id], request.token == expectedToken else { return }
+        pending.removeValue(forKey: id)
+        observedAttention[id] = nil
+        if !restoreIndependentQuestion(id) {
+            store.expireInteraction(sessionID: id)
+            reminders.cancel(id)
+            closeEmptyAttention()
+            resumeAutoDismiss()
+            onLayout?()
+        }
+        request.reply(json(["ok": false, "decision": "timeout", "request_id": request.requestID]))
+    }
+    // A hook temporarily owns the reply controls. Its deadline and decision
+    // apply only to that hook, even if the same turn also has an async question.
+    private func restoreIndependentQuestion(_ id: String) -> Bool {
+        guard let session = store.sessions[id], session.provider == "codex",
+              let request = codexInteractions[id]?.first(where: {
+                  $0.turnID == session.turnID && $0.method == "thread-follower-steer-turn" &&
+                      $0.expiresAt > ProcessInfo.processInfo.systemUptime
+              }) ?? configuredThread(session)?.requests.first else { return false }
+        let event = AgentEvent(sessionID: id, provider: "codex", kind: .waiting,
+            turnID: request.turnID, attentionRequestID: request.id)
+        guard let data = try? JSONEncoder().encode(event) else { return false }
+        receive(data, suppressPresentation: true, reply: { _ in })
+        return true
     }
     func interactions(for id: String) -> [AgentInteraction] {
         // A live hook owns its reply channel; do not show a second set of
         // Desktop controls for the same permission request.
         if let request = pending[id] {
+            guard ProcessInfo.processInfo.systemUptime < request.expiresAt else { return [] }
             let message = request.messageIsAppOwned ? L10n.tr(request.message) : request.message
             return [AgentInteraction(id: request.token, sessionID: id, detail: request.question ? "" : message,
                 questions: request.question ? [.init(id: "answer", title: message, options: [], optionDescriptions: [], secret: false)] : [],
                 actions: request.question ? [.init(id: "deny", label: "interaction.deny", destructive: true)] : [.init(id: "allow", label: "interaction.allowOnce", destructive: false),
                     .init(id: "deny", label: "interaction.deny", destructive: true)], expiresAt: request.expiresAt)]
         }
-        return codexInteractions[id]?.map(\.presentation) ?? []
+        let now = ProcessInfo.processInfo.systemUptime
+        return codexInteractions[id]?.compactMap { $0.expiresAt > now ? $0.presentation : nil } ?? []
     }
 
     func respondToInteraction(_ request: AgentInteraction, action: String? = nil, answers: [String: String] = [:]) {
-        guard interactions(for: request.sessionID).contains(request),
+        guard let status = store.sessions[request.sessionID]?.status, status == .waiting || status == .approval,
+              interactions(for: request.sessionID).contains(request),
               request.expiresAt > ProcessInfo.processInfo.systemUptime,
               request.actions.contains(where: { $0.id == action }) || (action == nil && request.accepts(answers: answers)) else { return }
         if let hook = pending[request.sessionID], hook.token == request.id {
@@ -1032,17 +1306,103 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func receiveCodexInteractions(_ id: String, requests: [CodexInteraction]) {
+    func configuredThread(_ session: AgentSession) -> CodexLocalSession? {
+        guard session.provider == "codex", session.connectionID == nil,
+              let current = localCodex[session.id], current.turn == session.turnID else { return nil }
+        return current
+    }
+
+    // The selection belongs to the thread. Tool hooks can report their own
+    // turn after a restart. Never use these labels to route a reply.
+    func selectedThreadSettings(_ session: AgentSession) -> (model: String?, effort: String?)? {
+        guard session.provider == "codex", session.connectionID == nil, session.status.isActive,
+              let thread = localCodex[session.id], thread.id == session.id else { return nil }
+        return (thread.model, thread.effort)
+    }
+
+    func displayEffort(_ session: AgentSession) -> String? {
+        selectedThreadSettings(session)?.effort ?? session.reasoningEffort
+    }
+
+    func receiveLocalSessions(_ received: [String: CodexLocalSession], bootstrap: Bool) {
+        guard defaults.bool(forKey: "codexAutoDetect"), !paused else { return }
+        let snapshots = received.mapValues { $0.excludingAnswered(answeredLocalRequests) }
+        let previous = localCodex
+        guard previous != snapshots else { return }
+        localCodex = snapshots
+        for id in Set(previous.keys).union(snapshots.keys) where snapshots[id] != previous[id] {
+            let current = snapshots[id]
+            let old = previous[id]
+            let session = store.sessions[id]
+            guard session?.connectionID == nil, session == nil || session?.provider == "codex",
+                  codexInteractions[id]?.contains(where: { !$0.local }) != true else { continue }
+            if current == nil || current?.turn != old?.turn {
+                if codexInteractions[id]?.first?.local == true { receiveCodexInteractions(id, requests: []) }
+                // Clear only the local wait we installed. A hook or a more
+                // recent Desktop request may already own the same session.
+                if let old, let owner = old.attentionID, observedAttention[id]?.id == owner,
+                   let session, session.turnID == old.turn, pending[id] == nil,
+                   session.status == .waiting || session.status == .approval {
+                    let event = AgentEvent(sessionID: id, provider: "codex", kind: .working,
+                        id: "local-state:" + UUID().uuidString, turnID: old.turn)
+                    if let data = try? JSONEncoder().encode(event) {
+                        receive(data, suppressPresentation: true, reply: { _ in })
+                    }
+                }
+            }
+            guard let current else { continue }
+            if let session, let turn = session.turnID, turn != current.turn { continue }
+            if let session, !session.status.isActive { continue }
+            guard !sessionFilter.hides(path: session?.projectPath ?? current.path, firstPrompt: session?.firstPrompt) else { continue }
+            let localWait = old?.attentionID != nil && old?.attentionID == observedAttention[id]?.id
+            let passiveWait = session?.status == .waiting && session?.lastEventID?.hasPrefix("desktop-stream:") == true &&
+                observedAttention[id] == nil
+            let resolved = (localWait || passiveWait) && current.attention == nil
+            let actionable = current.requests.filter { $0.expiresAt > ProcessInfo.processInfo.systemUptime }
+            if actionable.isEmpty, codexInteractions[id]?.first?.local == true {
+                receiveCodexInteractions(id, requests: [])
+            }
+            if pending[id] == nil, session == nil || session?.turnID == nil || resolved ||
+               (current.attention != nil && actionable.isEmpty && old?.attentionID != current.attentionID) {
+                let event = AgentEvent(sessionID: id, provider: "codex", kind: current.attention ?? .working,
+                    id: "local-state:" + UUID().uuidString, title: session == nil ? current.title : nil,
+                    projectPath: current.path, targetURL: "codex://threads/\(id)", modelName: current.model,
+                    turnID: current.turn, attentionRequestID: current.attentionID)
+                if let data = try? JSONEncoder().encode(event) {
+                    let expired = actionable.isEmpty && !current.requests.isEmpty
+                    receive(data, suppressPresentation: bootstrap || expired || current.attention == nil, reply: { _ in })
+                }
+            }
+            if !actionable.isEmpty, store.sessions[id]?.status.isActive == true {
+                receiveCodexInteractions(id, requests: actionable, restoring: bootstrap)
+            }
+        }
+        onLayout?()
+    }
+
+    func receiveCodexInteractions(_ id: String, requests: [CodexInteraction], restoring: Bool = false) {
         guard defaults.bool(forKey: "codexAutoDetect") else { return }
         let previous = codexInteractions[id] ?? []
         guard previous != requests else { return }
         codexInteractions[id] = requests.isEmpty ? nil : requests
         let active = Set(codexInteractions.values.flatMap { $0.map(\.id) })
         interactionErrors.formIntersection(active)
-        if let request = requests.first, let session = store.sessions[id], !sessionFilter.hides(path: session.projectPath, firstPrompt: session.firstPrompt) {
-            inject(["event": request.isApproval ? "approval.request" : "agent.waiting", "provider": "codex",
-                "session_id": id, "attention_request_id": request.id])
-            if !expanded || expansionOrigin == .automatic { selectedID = id }
+        if let request = requests.first, pending[id] == nil, let session = store.sessions[id],
+           session.provider == "codex", !sessionFilter.hides(path: session.projectPath, firstPrompt: session.firstPrompt) {
+            let event = AgentEvent(sessionID: id, provider: "codex",
+                kind: request.isApproval ? .approvalRequested : .waiting, turnID: request.turnID, attentionRequestID: request.id)
+            if let data = try? JSONEncoder().encode(event) {
+                receive(data, suppressPresentation: restoring, reply: { _ in })
+            }
+            // Subsequent questions can arrive while the first one is still open.
+            for extra in requests.dropFirst() where !previous.contains(where: { $0.id == extra.id }) {
+                var additional = event
+                additional.attentionRequestID = extra.id
+                if let cue = sessionSounds.consume(additional, status: .waiting, restoring: restoring) {
+                    soundPlayer.play(cue: cue, sessionID: id, enabled: defaults.bool(forKey: "sound"),
+                        quiet: quiet, volume: defaults.double(forKey: "soundVolume"))
+                }
+            }
         }
         revision += 1
         onLayout?()
@@ -1051,11 +1411,16 @@ final class AppModel: ObservableObject {
     func respondToCodex(_ request: CodexInteraction, action: String? = nil, answers: [String: String] = [:]) {
         guard codexInteractions[request.sessionID]?.contains(request) == true,
               request.expiresAt > ProcessInfo.processInfo.systemUptime,
-              !interactionSubmitting.contains(request.id), !interactionErrors.contains(request.id) else { return }
+              !(codexInteractions[request.sessionID] ?? []).contains(where: { interactionSubmitting.contains($0.id) }),
+              !interactionErrors.contains(request.id) else { return }
         interactionSubmitting.insert(request.id)
         let completion: (Bool) -> Void = { [weak self] success in
             guard let self else { return }
             self.interactionSubmitting.remove(request.id)
+            if success, request.local, !request.isApproval {
+                self.answeredLocalRequests.insert(request.id)
+                self.receiveLocalSessions(self.localCodex, bootstrap: false)
+            }
             if !success, self.codexInteractions[request.sessionID]?.contains(where: { $0.id == request.id }) == true {
                 self.interactionErrors.insert(request.id)
             }
@@ -1068,8 +1433,10 @@ final class AppModel: ObservableObject {
         if let p = pending.removeValue(forKey: id) { p.reply(json(["ok": false, "decision": "cancelled", "request_id": p.requestID])) }
     }
     func attentionIdentity(_ id: String, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String? {
-        if let request = codexInteractions[id]?.first, now < request.expiresAt { return request.id }
         if let request = pending[id], now < request.expiresAt { return "reply:\(request.requestID)" }
+        if let request = codexInteractions[id]?.first(where: { now < $0.expiresAt }) { return request.id }
+        if let session = store.sessions[id], session.status == .waiting || session.status == .approval,
+           let current = configuredThread(session), current.attention != nil { return current.attentionID }
         guard let request = observedAttention[id], !request.ownsResponse, (0..<45).contains(now - request.seenAt),
               let status = store.sessions[id]?.status, [.waiting, .approval].contains(status) else { return nil }
         return request.id
@@ -1077,7 +1444,7 @@ final class AppModel: ObservableObject {
     private func resumeAutoDismiss() {
         guard expanded, expansionOrigin == .automatic, !pointerInside,
               pending.isEmpty, codexInteractions.isEmpty, !sessions.contains(where: { attentionIdentity($0.id) != nil }) else { return }
-        reveal()
+        scheduleRevealDismiss(after: 0.45)
     }
     func dismiss(_ id: String) { dismissSessions([id]) }
     private func noteApplicationHost(_ host: AgentHostApplication, sessionID: String, at time: Date) {
@@ -1089,6 +1456,14 @@ final class AppModel: ObservableObject {
             applicationHostClaimTimes[oldest] = nil; applicationSessionHosts[oldest] = nil
         }
     }
+    private func forgetCard(_ id: String) {
+        applicationSessionHosts[id] = nil
+        applicationHostClaimTimes[id] = nil
+        activity[id] = nil
+        appOwnedTitles[id] = nil
+        appOwnedMessages[id] = nil
+        measuredSessionHeights[id] = nil
+    }
     private func dismissSessions(_ ids: [String]) {
         guard !ids.isEmpty else { return }
         for id in ids {
@@ -1097,12 +1472,10 @@ final class AppModel: ObservableObject {
             codexInteractions[id] = nil
             observedAttention[id] = nil
             store.removeSession(id: id)
-            applicationSessionHosts[id] = nil; applicationHostClaimTimes[id] = nil
-            appOwnedTitles[id] = nil
-            appOwnedMessages[id] = nil
-            measuredSessionHeights[id] = nil
-            if selectedID == id { selectedID = nil }
+            forgetCard(id)
+            if selectedID == id { selectedID = nil; requestBrowseSessionID = nil }
         }
+        closeEmptyAttention()
         revision += 1
         onLayout?()
     }
@@ -1129,12 +1502,28 @@ final class AppModel: ObservableObject {
     func json(_ object: [String: Any]) -> Data { (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8) }
     func setExpanded(_ value: Bool, origin: IslandExpansionOrigin = .manual, reason: String? = nil,
                      preferAttention: Bool = true) {
+        guard !value || (canExpandNotch && (origin == .manual || sessionPresentation.allowsNotch)) else { return }
+        if !value {
+            menuFullscreenDisplayID = nil
+            requestBrowseSessionID = nil
+        }
+        if !value && livePanelPhase == .open {
+            livePanelPointerEntered = false
+            livePanelPhase = .closing
+        }
         cancelExpansionTimer()
         cancelRevealTimer()
         if value { expansionOrigin = origin }
         if value && !expanded && preferAttention {
-            let queue = attentionQueue
-            if queue.waitingCount > 0 || !queue.rexErrors.isEmpty { showAttention() }
+            if hasWaitingItems(in: sessions) || !rexAttentionRows.isEmpty { showAttention() }
+            // Preserve an active draft. A stale selection must never cover
+            // the actionable question that just reopened the panel.
+            if showingAttention {
+                let items = attentionItems
+                if !items.contains(where: { $0.id == selectedAttention && $0.request != nil }) {
+                    selectedAttention = items.first?.id
+                }
+            }
         }
         guard expanded != value else { presentationPolicy?.expansionChanged(value, origin: origin); return }
         if !value {
@@ -1156,7 +1545,7 @@ final class AppModel: ObservableObject {
         }
         presentationPolicy?.expansionChanged(value, origin: origin)
         onLayout?()
-        if value && origin == .manual { focusPanel?() }
+        if value && origin == .manual && canExpandNotch { focusPanel?() }
     }
     private func cancelExpansionTimer() {
         expansionGeneration &+= 1
@@ -1170,11 +1559,16 @@ final class AppModel: ObservableObject {
         revealTimer = nil
     }
     func reveal(reason: String = "response-needed") {
+        guard sessionPresentation.allowsNotch && canExpandNotch else { return }
         if expanded, expansionOrigin != .automatic { return }
         setExpanded(true, origin: .automatic, reason: reason)
         guard pending.isEmpty, codexInteractions.isEmpty else { return }
+        scheduleRevealDismiss(after: max(2, defaults.double(forKey: "revealDwell")))
+    }
+    private func scheduleRevealDismiss(after delay: TimeInterval) {
+        cancelRevealTimer()
         let generation = revealGeneration
-        revealTimer = Timer.scheduledTimer(withTimeInterval: max(2, defaults.double(forKey: "revealDwell")), repeats: false) { [weak self] _ in
+        revealTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.revealGeneration == generation, self.expanded,
                       !self.pointerInside, self.pending.isEmpty, self.codexInteractions.isEmpty,
@@ -1184,7 +1578,7 @@ final class AppModel: ObservableObject {
         }
     }
     func hover(_ inside: Bool) {
-        let inside = inside && containsHoverLocation(hoverLocation())
+        let inside = inside && canExpandNotch && containsHoverLocation(hoverLocation())
         guard pointerInside != inside else { return }
         pointerInside = inside
         cancelExpansionTimer()
@@ -1230,7 +1624,13 @@ final class AppModel: ObservableObject {
                                 delay: defaults.double(forKey: "hoverDelay"))
     }
     private var canCollapseAfterPointerLeave: Bool {
-        presentationPolicy?.canCollapseOnMouseLeave ??
+        // Do not interpret moving away from the separate system card as
+        // leaving Sessions. Ordinary hover-close applies after actual pointer
+        // movement through the visible expanded window, not its future frame.
+        if sessionPresentation.mode == .liveActivity {
+            guard livePanelPointerEntered, defaults.bool(forKey: "collapseOnMouseLeave") else { return false }
+        }
+        return presentationPolicy?.canCollapseOnMouseLeave ??
             (expanded && !pointerInside && pending.isEmpty && codexInteractions.isEmpty && !defaults.bool(forKey: "keepOpen"))
     }
     func activateSession(_ session: AgentSession) {
@@ -1325,13 +1725,21 @@ final class AppModel: ObservableObject {
             cancelRevealTimer()
             presentationPolicy?.expansionChanged(true, origin: .manual)
         }
+        requestBrowseSessionID = expanded ? id : nil
         selectedID = id
         if let id { reminders.cancel(id) }
         onLayout?()
     }
     func moveSelection(_ delta: Int) {
         guard tab == .sessions, !showingHistory else { return }
-        let items = visibleSessionSelection
+        if showingAttention {
+            let items = attentionItems
+            guard !items.isEmpty else { return }
+            let current = items.firstIndex { $0.id == selectedAttention } ?? 0
+            selectAttention(items[min(items.count - 1, max(0, current + delta))].id)
+            return
+        }
+        let items = filtered
         guard !items.isEmpty else { return }
         let index = selectedID.flatMap { id in items.firstIndex { $0.id == id } } ?? (delta > 0 ? -1 : items.count)
         selectSession(items[min(items.count - 1, max(0, index + delta))].id)
@@ -1342,7 +1750,16 @@ final class AppModel: ObservableObject {
         guard expanded else { return false }
         if keyCode == 53 { setExpanded(false); return true }
         guard tab == .sessions, !showingHistory else { return false }
-        let items = visibleSessionSelection
+        if showingAttention {
+            let items = attentionItems
+            if [125, 126].contains(keyCode) { moveSelection(keyCode == 125 ? 1 : -1); return true }
+            guard let characters, let number = Int(characters), (0...9).contains(number) else { return false }
+            let index = number == 0 ? 9 : number - 1
+            guard items.indices.contains(index) else { return false }
+            selectAttention(items[index].id)
+            return true
+        }
+        let items = filtered
         switch keyCode {
         case 125, 126:
             guard !items.isEmpty else { return false }
@@ -1357,12 +1774,6 @@ final class AppModel: ObservableObject {
             selectSession(items[number - 1].id)
         }
         return true
-    }
-
-    private var visibleSessionSelection: [AgentSession] {
-        guard showingAttention else { return filtered }
-        let queue = visibleAttentionQueue
-        return (queue.requests + queue.errors).map(\.session)
     }
 
     func shutdown() {
@@ -1384,8 +1795,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let model: AppModel
     var panel: IslandPanel!
     var statusItem: NSStatusItem!
+    private var utilityStatusItemObservation: AnyCancellable?
+    private var reconciliationDemandObservation: AnyCancellable?
     private(set) var statusIconStyle: CompanionStyle?
     var settingsWindow: NSWindow?
+    private var allowLegacyOverlay = true
+    private var transientCloseWatchdog: Task<Void, Never>?
+    private var widgetHandoff: Task<Void, Never>?
+    private var widgetHandoffDeadline: Task<Void, Never>?
+    private var widgetFullscreenDisplayID: String?
+    private var startupReopenDeadline: Task<Void, Never>?
+    private let liveLifecycleLog = Logger(subsystem: "io.github.eugeneb1ack.si-notch", category: "LiveActivityLifecycle")
+    private let liveHandoffLog = Logger(subsystem: "io.github.eugeneb1ack.si-notch", category: "LiveActivityHandoff")
+    private var deferredSessionsLink = false
     var settingsPresented = false
     private var settingsTab = 0
     private var settingsProvider = "codex"
@@ -1404,7 +1826,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var shortcutConfiguration: String?
 
     init(model: AppModel? = nil) {
-        self.model = model ?? AppModel(defaults: CommandLine.arguments.contains(where: { ["--qa-interactions", "--qa-showcase-only"].contains($0) })
+        self.model = model ?? AppModel(defaults: CommandLine.arguments.contains(where: { ["--qa-interactions", "--qa-showcase-only", "--qa-attention-only"].contains($0) })
             ? UserDefaults(suiteName: "si-notch.interaction-qa.\(UUID().uuidString)")! : .standard)
         super.init()
     }
@@ -1413,7 +1835,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel = IslandPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
         panel.level = .statusBar
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.collectionBehavior = Self.sessionsPanelBehavior(inFullscreen: false)
         panel.isMovable = false; panel.hidesOnDeactivate = false
         panel.delegate = self
         panel.animationBehavior = .none
@@ -1422,12 +1844,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // through the AppKit frame animation.
         host.sizingOptions = []
         host.onHover = { [weak model] inside in model?.hover(inside) }
+        host.onPhysicalMovementInsideWindow = { [weak model] in model?.recordPhysicalEntryIntoLivePanel() }
         host.onPointerMove = { [weak model] location in model?.hoverMovement(to: location) }
         model.hoverHitTest = { [weak host] location in host?.containsHoverPoint(location) ?? false }
         panel.contentView = host
         model.onLayout = { [weak self] in
+            self?.reconcileSessionActivity()
             self?.model.presentationPolicy?.refresh()
             self?.layout()
+        }
+        model.refreshSessionPresentation = { [weak self] in self?.reconcileSessionActivity() }
+        model.changeSessionPresentation = { [weak self] mode in self?.selectSessionSurface(mode) }
+        model.retrySessionActivity = { [weak self] in self?.reconcileSessionActivity(explicit: true) }
+        model.openLivePanel = { [weak self] in self?.openActivitySessions() }
+        model.sessionPresentation.onNotchVisibilityChanged = { [weak self] in self?.synchronizeSessionSurface() }
+        model.sessionPresentation.foregroundSnapshot = { [weak self] in
+            guard let self else { return (counts: .init(working: 0, attention: 0), foreground: false) }
+            return (self.model.liveSessionCounts, self.sessionActivityIsForeground)
         }
         model.openSettings = { [weak self] in self?.showSettings() }
         model.openUsage = { [weak self] id in
@@ -1445,9 +1878,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.setSettingsContent(tab: 10, provider: "hermes")
         }
         model.closeSettings = { [weak self] in self?.settingsWindow?.close() }
-        model.focusPanel = { [weak self] in self?.panel.makeKey() }
+        model.focusPanel = { [weak self] in
+            guard let self, self.model.canExpandNotch, self.panel.isVisible else { return }
+            self.panel.makeKey()
+        }
         installMainMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        // There may be a surviving native activity while the process starts.
+        // Subscribe once the system state has been reconciled below.
+        statusItem.isVisible = false
         refreshStatusIcon()
         observers.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification,
             object: nil, queue: .main) { [weak self] _ in
@@ -1464,6 +1903,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             QAInteractionSession.start(delegate: self, socket: CommandLine.arguments[i + 1], sessionID: CommandLine.arguments[i + 2])
             return
         }
+        #if SI_NATIVE_LIVE_ACTIVITY
+        if #available(macOS 27.3, *) {
+            let controller = SessionLiveController(backend: NativeSessionBackend(defaults: model.defaults))
+            model.attachSystemActivity(controller)
+        }
+        #endif
+        model.utilityIsVisible = { [weak self] in self?.statusItem?.isVisible ?? false }
+        utilityStatusItemObservation = model.sessionPresentation.$utilityStatusItemVisible.sink { [weak self] visible in
+            self?.refreshStatusIcon()
+            self?.statusItem?.isVisible = visible
+        }
         model.presentationPolicy = PresentationPolicy(defaults: model.defaults,
             state: { [weak self] in
                 guard let self else { return IslandPresentationState() }
@@ -1475,6 +1925,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onAutoDismiss: { [weak model] in model?.setExpanded(false, origin: .automatic) },
             fullScreen: { [weak self] in self?.fullScreenWindowLevel() != nil },
             onFullScreenChange: { [weak self] in self?.fullScreenChanged($0) })
+        if let policy = model.presentationPolicy {
+            reconciliationDemandObservation = model.sessionPresentation.$mode
+                .combineLatest(model.$livePanelPhase)
+                .map { Self.requiresPeriodicPresentation(mode: $0.0, phase: $0.1) }
+                .removeDuplicates()
+                .sink { [weak policy] in policy?.setPeriodicReconciliationEnabled($0) }
+        }
         model.presentationPolicy?.start()
         model.start()
         UpdateBackgroundChecker.shared.start()
@@ -1486,13 +1943,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return self.model.handlePanelKey(event.keyCode, characters: event.charactersIgnoringModifiers) ? nil : event
         }
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in
+            self?.invalidateFullscreenAccess()
             self?.fullScreenSpaceProbe.reset()
             self?.layout(allowAnimation: false)
             self?.model.presentationPolicy?.refresh()
         } })
         for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
             observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.layout(allowAnimation: false) }
+                Task { @MainActor in
+                    if name == NSWorkspace.activeSpaceDidChangeNotification { self?.invalidateFullscreenAccess() }
+                    self?.layout(allowAnimation: false)
+                }
             })
         }
         observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -1500,18 +1961,292 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         })
         observers.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in
             if self?.model.defaults.bool(forKey: "hideInFullScreen") == false { self?.fullScreenSpaceProbe.reset() }
-            self?.model.reconcileFilters(); self?.model.refreshCodexObserver(); self?.layout(); self?.rebuildMenu(); self?.installMainMenu(); self?.installShortcut()
+            self?.model.reconcileFilters(); self?.model.refreshCodexObserver(); self?.reconcileSessionActivity(); self?.layout(); self?.rebuildMenu(); self?.installMainMenu(); self?.installShortcut()
             self?.settingsWindow?.title = L10n.tr("si-notch · Настройки")
         } })
-        if CommandLine.arguments.contains("--settings") { showSettings() }
-        else if !model.defaults.bool(forKey: "agentDiscoveryPresented") {
+        let source = SessionActivityLaunch.source(event: NSAppleEventManager.shared().currentAppleEvent,
+            isDefault: (notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? NSNumber)?.boolValue == true,
+            hidden: NSApp.isHidden, arguments: CommandLine.arguments)
+        if deferredSessionsLink { deferredSessionsLink = false; openActivitySessions(activateFromWidget: true) }
+        else if CommandLine.arguments.contains("--settings") { showSettings() }
+        else if model.sessionPresentation.mode == .liveActivity {
+            liveLifecycleLog.info("Native activity startup: \(source.rawValue, privacy: .public)")
+            if source == .ordinaryOpen && !sessionActivityIsForeground {
+                requestNativeStartupForeground()
+            } else {
+                reconcileSessionActivity()
+            }
+        } else if source == .ordinaryOpen && !model.defaults.bool(forKey: "agentDiscoveryPresented") {
             model.defaults.set(true, forKey: "agentDiscoveryPresented")
             model.openIntegrations?()
         }
     }
+
+    private func requestNativeStartupForeground() {
+        guard startupReopenDeadline == nil, model.sessionPresentation.mode == .liveActivity,
+              model.sessionPresentation.isSupported, model.systemActivity?.running == false else { return }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        configuration.createsNewApplicationInstance = false
+        configuration.allowsRunningApplicationSubstitution = false
+        // LSUIElement does not activate a cold app on default open. A public
+        // foreground reopen targets the same now-running bundle. Suppress its
+        // one echo so this user action shows only the native indicator.
+        startupReopenDeadline = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            self?.startupReopenDeadline = nil
+        }
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { [weak self] running, error in
+            Task { @MainActor in
+                guard let self else { return }
+                guard error == nil, running?.processIdentifier == getpid() else {
+                    self.startupReopenDeadline?.cancel()
+                    self.startupReopenDeadline = nil
+                    self.liveLifecycleLog.error("Native activity startup: foreground reopen failed")
+                    return
+                }
+                self.reconcileSessionActivity()
+            }
+        }
+    }
+
+    static func requiresPeriodicPresentation(mode: SessionSurfaceMode, phase: AppModel.LivePanelPhase) -> Bool {
+        mode != .liveActivity || phase != .hidden
+    }
+
+    // These entry points only navigate. Shell URLs cannot mutate any agent.
+    static func acceptsSessionsURL(_ url: URL) -> Bool {
+        let value = url.absoluteString
+        return value == "si-notch://sessions" || value == "si-notch://sessions/"
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if model.sessionPresentation.mode == .liveActivity,
+           urls.compactMap(LiveSessionsLink.token(from:)).contains(where: { model.systemActivity?.acceptsWidgetNavigation($0) == true }) {
+            // An Activity can open this temporary fullscreen panel only with
+            // its own live card link; the legacy app URL remains desktop-only.
+            routeWidgetSessions(allowFullscreenCard: true)
+        } else if urls.contains(where: Self.acceptsSessionsURL) {
+            routeWidgetSessions()
+        }
+    }
+
+    #if SI_NATIVE_LIVE_ACTIVITY
+    func application(_ application: NSApplication, continue userActivity: NSUserActivity,
+                     restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void) -> Bool {
+        guard #available(macOS 27.3, *),
+              userActivity.activityType == NSUserActivityTypeLiveActivity else { return false }
+        routeWidgetSessions()
+        return true
+    }
+    #endif
+
+    private func routeWidgetSessions(allowFullscreenCard: Bool = false) {
+        guard model.presentationPolicy != nil else { deferredSessionsLink = true; return }
+        openActivitySessions(activateFromWidget: true, allowFullscreenCard: allowFullscreenCard)
+    }
+
+    private var sessionActivityIsForeground: Bool {
+        NSApp.isActive && NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid()
+    }
+
+    private func reconcileSessionActivity(explicit: Bool = false) {
+        guard model.sessionPresentation.mode == .liveActivity || model.sessionPresentation.status == .returningToNotch else { return }
+        model.sessionPresentation.reconcile(model.liveSessionCounts, foreground: sessionActivityIsForeground, explicit: explicit)
+    }
+    func applicationDidBecomeActive(_ notification: Notification) { reconcileSessionActivity() }
+    func applicationDidResignActive(_ notification: Notification) { reconcileSessionActivity() }
+    private func openActivitySessions(activateFromWidget: Bool = false, allowFullscreenCard: Bool = false) {
+        guard widgetHandoff == nil else { return }
+        // LaunchServices can activate the host and bring its last Settings
+        // window forward before it delivers the widget URL. An Open Sessions
+        // action owns only the session panel, even if fullscreen blocks it.
+        if let settingsWindow, settingsPresented || settingsWindow.isVisible || settingsWindow.isMiniaturized {
+            settingsWindow.close()
+        }
+        model.presentationPolicy?.refresh()
+        let cardScreen = allowFullscreenCard ? clickedNativeFullscreenScreen() : nil
+        guard cardScreen != nil || !blocksOrdinarySessionsInFullscreen else { return }
+        if model.sessionPresentation.mode != .liveActivity {
+            model.revealLiveSessions()
+            return
+        }
+        // Desktop navigation may focus the app as before. A fullscreen card
+        // only orders a nonactivating panel on the already-active Space.
+        if activateFromWidget && cardScreen == nil && !NSApp.isActive { NSApp.activate() }
+        if activateFromWidget {
+            if model.livePanelPhase == .open && model.systemActivity?.isSystemSurfaceClear == true {
+                if model.tab != .sessions { model.revealLiveSessions() }
+                return
+            }
+            // A currently open panel may have been reached through the
+            // shortcut rather than following a native card.
+            if model.livePanelPhase != .hidden { dismissTransientLivePanel(restoreNative: false) }
+            widgetFullscreenDisplayID = cardScreen.map(screenID(_:))
+            model.presentationPolicy?.refresh()
+            beginWidgetHandoff()
+            return
+        }
+        if model.livePanelPhase != .open || model.tab != .sessions { model.revealLiveSessions() }
+        openTransientLivePanel(activateFromWidget: activateFromWidget)
+    }
+
+    private func beginWidgetHandoff() {
+        guard widgetHandoff == nil else { return }
+        guard let priorIDs = model.sessionPresentation.prepareWidgetNavigation() else {
+            widgetFullscreenDisplayID = nil
+            return
+        }
+        liveHandoffLog.info("Waiting for ActivityKit dismissal before showing Sessions")
+        widgetHandoff = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let ready = await self.model.sessionPresentation.waitForWidgetNavigation(priorIDs)
+            guard !Task.isCancelled else { return }
+            self.model.presentationPolicy?.refresh()
+            guard !Task.isCancelled, ready, self.model.sessionPresentation.mode == .liveActivity,
+                  self.widgetFullscreenDisplayID != nil ? self.widgetFullscreenSpaceStillActive : !self.blocksOrdinarySessionsInFullscreen else {
+                self.cancelWidgetHandoff()
+                return
+            }
+            self.widgetHandoff = nil
+            self.widgetHandoffDeadline?.cancel()
+            self.widgetHandoffDeadline = nil
+            self.model.revealLiveSessions()
+            self.openTransientLivePanel(activateFromWidget: true, explicitFullscreenCard: self.widgetFullscreenDisplayID != nil)
+        }
+        widgetHandoffDeadline = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self else { return }
+            // Never stack the surfaces if the OS has not confirmed dismissal.
+            self.liveHandoffLog.error("ActivityKit dismissal did not settle; Sessions stayed closed")
+            self.cancelWidgetHandoff()
+        }
+    }
+
+    private func cancelWidgetHandoff(restoreNative: Bool = true) {
+        guard let handoff = widgetHandoff else { return }
+        widgetHandoff = nil
+        handoff.cancel()
+        widgetHandoffDeadline?.cancel()
+        widgetHandoffDeadline = nil
+        widgetFullscreenDisplayID = nil
+        model.sessionPresentation.endSessionsPanel()
+        if restoreNative { reconcileSessionActivity() }
+    }
+
+    private func openTransientLivePanel(activateFromWidget: Bool = false, explicitFullscreenCard: Bool = false) {
+        guard widgetHandoff == nil,
+              explicitFullscreenCard ? widgetFullscreenSpaceStillActive : !blocksOrdinarySessionsInFullscreen,
+              model.sessionPresentation.beginSessionsPanel() else {
+            if explicitFullscreenCard {
+                widgetFullscreenDisplayID = nil
+                model.sessionPresentation.endSessionsPanel()
+                reconcileSessionActivity()
+            }
+            return
+        }
+        let prior = model.livePanelPhase
+        guard model.admitLivePanel(explicitFullscreenCard: explicitFullscreenCard) else {
+            widgetFullscreenDisplayID = nil
+            model.sessionPresentation.endSessionsPanel()
+            reconcileSessionActivity()
+            return
+        }
+        panel.collectionBehavior = Self.sessionsPanelBehavior(inFullscreen: explicitFullscreenCard)
+        liveHandoffLog.info("Opening the existing Sessions panel")
+        transientCloseWatchdog?.cancel()
+        transientCloseWatchdog = nil
+        // Give the existing animator a transparent compact frame to start from.
+        // Reopening during collapse instead retargets from the current frame.
+        if prior == .hidden {
+            layout(allowAnimation: false)
+            guard model.canDrawPanel else { dismissTransientLivePanel(); return }
+            panel.orderFrontRegardless()
+        }
+        model.presentationPolicy?.noteActivity()
+        model.setExpanded(true)
+        if activateFromWidget && !explicitFullscreenCard && model.canExpandNotch {
+            panel.makeKeyAndOrderFront(nil)
+        } else {
+            model.focusPanel?()
+        }
+    }
+    private func selectSessionSurface(_ mode: SessionSurfaceMode) {
+        if model.sessionPresentation.mode != mode {
+            cancelWidgetHandoff(restoreNative: false)
+            dismissTransientLivePanel(restoreNative: false)
+        }
+        model.sessionPresentation.select(mode)
+        refreshStatusIcon()
+        reconcileSessionActivity(explicit: true)
+    }
+    private func synchronizeSessionSurface() {
+        guard panel != nil else { return }
+        let allowed = model.sessionPresentation.allowsNotch
+        guard allowed != allowLegacyOverlay else { return }
+        allowLegacyOverlay = allowed
+        if !allowed {
+            dismissTransientLivePanel()
+            frameAnimation?.stop()
+            frameAnimation = nil
+            panel.orderOut(nil)
+            panel.level = .statusBar
+            if let host = panel.contentView as? TrackingHost<IslandView> {
+                host.tracksHiddenHover = false
+                host.resetHover(requiringExit: false)
+            }
+            model.setExpanded(false, origin: .automatic)
+            model.hover(false)
+        }
+        // Keep the Space observer alive in both modes. It admits explicit
+        // desktop actions and immediately suppresses a panel on fullscreen entry.
+        model.presentationPolicy?.refresh(forceVisibilityUpdate: true)
+    }
+    private func dismissTransientLivePanel(restoreNative: Bool = true) {
+        transientCloseWatchdog?.cancel()
+        transientCloseWatchdog = nil
+        guard model.livePanelPhase != .hidden else { return }
+        frameAnimation?.stop()
+        frameAnimation = nil
+        // Restore while the app is still legitimately foreground. Make the
+        // fading surface fully transparent first; the two never draw together.
+        // Changing the model can synchronously order out the panel, so do not
+        // publish its closed phase or run layout before requesting restoration.
+        panel.alphaValue = 0
+        model.sessionPresentation.endSessionsPanel()
+        if restoreNative { reconcileSessionActivity() }
+        model.releaseLivePanel()
+        model.setExpanded(false, origin: .automatic)
+        model.hover(false)
+        panel.orderOut(nil)
+        panel.collectionBehavior = Self.sessionsPanelBehavior(inFullscreen: false)
+        panel.alphaValue = 1
+        widgetFullscreenDisplayID = nil
+    }
+    private func finishLivePanelCollapse() {
+        if model.livePanelPhase == .closing { dismissTransientLivePanel() }
+    }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        startupReopenDeadline?.cancel()
+        startupReopenDeadline = nil
+        model.sessionPresentation.cancelForegroundRetry()
+        cancelWidgetHandoff(restoreNative: false)
+        dismissTransientLivePanel(restoreNative: false)
+        guard let activity = model.systemActivity, activity.hasPendingWork else { return .terminateNow }
+        activity.stop()
+        // A stalled system service must not prevent logout or an app update.
+        var answered = false
+        let reply: @MainActor () -> Void = {
+            if !answered { answered = true; sender.reply(toApplicationShouldTerminate: true) }
+        }
+        Task { @MainActor in await activity.waitForWrites(); reply() }
+        Task { @MainActor in try? await Task.sleep(nanoseconds: 2_000_000_000); reply() }
+        return .terminateLater
+    }
     func applicationWillTerminate(_ notification: Notification) { frameAnimation?.stop(); model.presentationPolicy?.stop(); fullScreenSpaceProbe.reset(); model.shutdown(); if let panelKeyMonitor { NSEvent.removeMonitor(panelKeyMonitor) }; if let hotKey { UnregisterEventHotKey(hotKey) }; if let eventHandler { RemoveEventHandler(eventHandler) } }
-    private func fullScreenWindowLevel() -> Int? {
-        guard let screen = selectedScreen() else { return nil }
+    private func fullScreenWindowLevel(on target: NSScreen? = nil) -> Int? {
+        guard let screen = target ?? selectedScreen() else { return nil }
         let space: FullScreenDetector.SpaceEvidence
         if fullScreenSpaceProbe.read(on: screen) == .fullScreen {
             space = NSScreen.screens.count == 1 || NSScreen.screensHaveSeparateSpaces
@@ -1519,14 +2254,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else { space = .unknown }
         return FullScreenDetector.coveringWindowLevel(on: screen, space: space)
     }
+    private var blocksOrdinarySessionsInFullscreen: Bool {
+        if model.presentationPolicy?.isFullScreen == true { return true }
+        guard model.sessionPresentation.mode == .liveActivity else { return false }
+        if let cursorScreen, fullScreenSpaceProbe.read(on: cursorScreen) == .fullScreen { return true }
+        return !model.defaults.bool(forKey: "hideInFullScreen") &&
+            (selectedScreen().map(isConfirmedNativeFullscreen(on:)) ?? false)
+    }
+
+    private func isConfirmedNativeFullscreen(on screen: NSScreen) -> Bool {
+        let displays = NSScreen.screens
+        return (displays.count == 1 || NSScreen.screensHaveSeparateSpaces) &&
+            fullScreenSpaceProbe.read(on: screen) == .fullScreen
+    }
+
+    private var cursorScreen: NSScreen? {
+        let location = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: { $0.frame.contains(location) })
+    }
+
+    private func clickedNativeFullscreenScreen() -> NSScreen? {
+        guard let screen = cursorScreen, isConfirmedNativeFullscreen(on: screen) else { return nil }
+        return screen
+    }
+
+    private var widgetFullscreenSpaceStillActive: Bool {
+        guard widgetFullscreenDisplayID != nil, let screen = selectedScreen() else { return false }
+        return isConfirmedNativeFullscreen(on: screen)
+    }
+
+    private func invalidateFullscreenAccess() {
+        if model.menuFullscreenDisplayID != nil { model.setExpanded(false, origin: .automatic) }
+        invalidateWidgetFullscreenAccess()
+    }
+
+    private func invalidateWidgetFullscreenAccess() {
+        guard widgetFullscreenDisplayID != nil else { return }
+        cancelWidgetHandoff()
+        dismissTransientLivePanel()
+        widgetFullscreenDisplayID = nil
+    }
+
+    static func sessionsPanelBehavior(inFullscreen fullscreen: Bool) -> NSWindow.CollectionBehavior {
+        var behavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        if fullscreen { behavior.insert(.canJoinAllApplications) }
+        return behavior
+    }
+
     func selectedScreen() -> NSScreen? {
+        if let scopedDisplay = model.menuFullscreenDisplayID ?? widgetFullscreenDisplayID {
+            return NSScreen.screens.first(where: { screenID($0) == scopedDisplay })
+        }
         let preferred = model.defaults.string(forKey: "screenID")
         if let preferred, let screen = NSScreen.screens.first(where: { screenID($0) == preferred }) { return screen }
         if model.defaults.bool(forKey: "followFocus"), let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) { return screen }
         return NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.screens.first
     }
     func layout(allowAnimation: Bool = true) {
-        guard let screen = selectedScreen() else { return }
+        let isLive = model.sessionPresentation.mode == .liveActivity
+        guard !isLive || model.canDrawPanel, let screen = selectedScreen() else { return }
+        if !isLive {
+            let behavior = Self.sessionsPanelBehavior(inFullscreen: model.menuFullscreenDisplayID != nil)
+            if panel.collectionBehavior != behavior { panel.collectionBehavior = behavior }
+        }
+        if model.livePanelPhase == .closing && transientCloseWatchdog == nil {
+            // A display link stops ticking if this window becomes fully occluded.
+            transientCloseWatchdog = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(1.6))
+                guard !Task.isCancelled else { return }
+                self?.finishLivePanelCollapse()
+            }
+        }
         let geometry = NotchGeometry(screenFrame: screen.frame, topInset: screen.safeAreaInsets.top,
                                      auxiliaryTopLeftArea: screen.auxiliaryTopLeftArea,
                                      auxiliaryTopRightArea: screen.auxiliaryTopRightArea,
@@ -1542,7 +2340,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let preferredWidth = max(360, model.defaults.double(forKey: "panelWidth"))
         let maxHeight = max(345, model.defaults.double(forKey: "panelHeight"))
         let width: CGFloat, height: CGFloat
-        if model.showAgents {
+        if !model.expanded {
+            (width, height) = (model.expandedPanelWidth, model.expandedPanelHeight)
+        } else if model.showAgents {
             let available = CGSize(width: max(1, screen.visibleFrame.width - 24),
                 height: max(1, screen.frame.maxY - placement.topOffset - screen.visibleFrame.minY - 14))
             let plan = AgentPanelLayout.fit(model.agentPanelContent,
@@ -1595,36 +2395,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         targetScreenID = currentScreenID
         targetBelowMenu = menuMode
         targetExpanded = model.expanded
-        guard panel.frame != rect else { return }
+        guard panel.frame != rect else { finishLivePanelCollapse(); return }
         // A system reposition is not an animation origin. Reattach first so the
         // next hover expands down from the screen edge rather than from a gap.
         guard animate, abs(panel.frame.maxY - rect.maxY) < 0.5 else {
             panel.setFrame(rect, display: true, animate: false)
+            finishLivePanelCollapse()
             return
         }
         // Retain an explicitly cancellable animation so reversal, display changes,
         // and Reduce Motion start from the real current frame without a late snap.
         let animation = IslandWindowAnimator(window: panel, destination: rect,
             transition: transition, framesPerSecond: screen.maximumFramesPerSecond,
-            initialVelocity: velocity, onFrame: onAnimationFrame)
+            initialVelocity: velocity, onFrame: onAnimationFrame, onSettled: { [weak self] in self?.finishLivePanelCollapse() })
         frameAnimation = animation
         animation.start()
     }
     func applyIslandVisibility(_ visible: Bool) {
         let host = panel.contentView as? TrackingHost<IslandView>
-        host?.tracksHiddenHover = model.presentationPolicy?.currentDecision?.hiddenReason == .fullScreen
-        if visible {
-            let reveal = !panel.isVisible && model.presentationPolicy?.isFullScreen == true && model.expanded
-            if model.presentationPolicy?.isFullScreen == true && model.expanded {
-                let playerLevel = fullScreenWindowLevel() ?? 0
-                panel.level = NSWindow.Level(rawValue: max(NSWindow.Level.statusBar.rawValue,
-                    min(Int(CGShieldingWindowLevel()) + 1, playerLevel + 1)))
+        host?.tracksHiddenHover = false
+        // The visibility decision includes any explicit, display-scoped menu opening.
+        if visible && model.canDrawPanel {
+            // A transient Live panel is ordered by the explicit user route to
+            // let frame animation begin at the cutout rather than jump.
+            if model.sessionPresentation.allowsNotch {
+                layout(allowAnimation: false)
+                panel.orderFrontRegardless()
             }
-            if !reveal { layout(allowAnimation: false) }
-            panel.orderFrontRegardless()
-            if reveal { layout() }
         } else {
-            panel.orderOut(nil)
+            if model.livePanelPhase == .closing {
+                finishLivePanelCollapse()
+            } else {
+                panel.orderOut(nil)
+            }
             panel.level = .statusBar
             model.hover(false)
             if model.presentationPolicy?.currentDecision?.hiddenReason == .noSessions {
@@ -1634,19 +2437,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     func fullScreenChanged(_ active: Bool) {
+        // Selecting the menu on a different display can itself switch the probe
+        // to a fullscreen Space. A real Space/display change revokes this grant.
+        if active && model.menuFullscreenDisplayID != nil { return }
         // Entering a fullscreen Space must also dismiss an already-open panel.
-        // A pointer parked at the camera must leave and return before revealing.
+        // A pointer parked at the camera must not wake a hidden overlay.
+        if widgetFullscreenDisplayID != nil && (widgetHandoff != nil || model.livePanelAdmittedInFullscreen) {
+            invalidateWidgetFullscreenAccess()
+        } else if active {
+            cancelWidgetHandoff()
+            dismissTransientLivePanel()
+        }
         model.hover(false)
         model.setExpanded(false, origin: .automatic)
         (panel.contentView as? TrackingHost<IslandView>)?.resetHover(requiringExit: active)
     }
     func screenID(_ s: NSScreen) -> String { String(describing: s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] ?? "main") }
     func refreshStatusIcon() {
+        guard let button = statusItem?.button else { return }
         let style = CompanionStyle(rawValue: model.defaults.string(forKey: "companionStyle") ?? "") ?? .robot
-        guard let button = statusItem?.button, statusIconStyle != style else { return }
+        guard statusIconStyle != style else { return }
         button.image = StatusBarIcon.make(style: style)
         statusIconStyle = style
     }
+
     func windowDidMove(_ notification: Notification) {
         guard notification.object as? IslandPanel === panel, let targetPanelFrame,
               abs(panel.frame.maxY - targetPanelFrame.maxY) >= 0.5 else { return }
@@ -1656,7 +2470,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func rebuildMenu() {
         let m = NSMenu()
-        m.addItem(withTitle: L10n.tr("Открыть si-notch"), action: #selector(toggleIsland), keyEquivalent: "")
+        m.addItem(withTitle: L10n.tr("Открыть si-notch"), action: #selector(openIslandFromMenu), keyEquivalent: "")
         m.addItem(withTitle: L10n.tr("Настройки…"), action: #selector(showSettings), keyEquivalent: ",")
         m.addItem(withTitle: L10n.tr("settings.usage"), action: #selector(showUsage), keyEquivalent: "")
         let available = model.defaults.string(forKey: "updateAvailableVersion") ?? ""
@@ -1694,12 +2508,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         showSettings()
         setSettingsContent(tab: 9)
     }
-    @objc func toggleIsland() { let hidden = !panel.isVisible; model.presentationPolicy?.noteActivity(); model.setExpanded(hidden || !model.expanded) }
-    @objc func togglePause() { model.paused.toggle(); rebuildMenu() }
+    @objc func openIslandFromMenu() {
+        model.presentationPolicy?.refresh()
+        guard model.sessionPresentation.allowsNotch else { toggleIsland(); return }
+        let clicked = cursorScreen
+        let screen: NSScreen?
+        if let clicked, fullScreenWindowLevel(on: clicked) != nil { screen = clicked }
+        else if model.presentationPolicy?.isFullScreen == true { screen = selectedScreen() }
+        else { screen = nil }
+        guard let screen else { toggleIsland(); return }
+        model.openFromFullscreenMenu(on: screenID(screen))
+        model.presentationPolicy?.refresh(forceVisibilityUpdate: true)
+    }
+
+    @objc func toggleIsland() {
+        model.presentationPolicy?.refresh()
+        guard !blocksOrdinarySessionsInFullscreen else { return }
+        if model.sessionPresentation.mode == .liveActivity {
+            if model.livePanelPhase == .open { model.setExpanded(false) }
+            else { openTransientLivePanel() }
+            return
+        }
+        guard model.canExpandNotch else { return }
+        let hidden = !panel.isVisible
+        model.presentationPolicy?.noteActivity()
+        model.setExpanded(hidden || !model.expanded)
+    }
+    @objc func togglePause() {
+        model.paused.toggle()
+        reconcileSessionActivity()
+        rebuildMenu()
+    }
     @objc func toggleQuiet() { model.defaults.set(!model.quiet, forKey: "quiet"); rebuildMenu() }
     @objc func clearFinished() { model.clearFinished() }
     @objc func quit() { NSApp.terminate(nil) }
     @objc func showSettings() {
+        cancelWidgetHandoff()
         settingsPresented = true
         if settingsWindow == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 720), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -1720,11 +2564,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.presentationPolicy?.refresh(forceVisibilityUpdate: true)
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        let expectsForeground = SessionActivityLaunch.expectsForegroundOnReopen(NSAppleEventManager.shared().currentAppleEvent)
+        if expectsForeground, let echo = startupReopenDeadline {
+            echo.cancel()
+            startupReopenDeadline = nil
+            reconcileSessionActivity()
+            return false
+        }
+        if model.sessionPresentation.mode == .liveActivity {
+            if expectsForeground, widgetHandoff == nil { openActivitySessions() }
+            // Our flow has already handled the event. AppKit must not apply
+            // regular NSWindow reopening in addition to the transient panel.
+            return false
+        }
         showSettings()
         return true
     }
     func windowWillClose(_ notification: Notification) {
-        guard let closing = notification.object as? NSWindow, closing === settingsWindow else { return }
+        guard let closing = notification.object as? NSWindow else { return }
+        guard closing === settingsWindow else { return }
         settingsPresented = false
         // A retained NSHostingView keeps observing agent events and animating
         // companion previews after its window closes. Recreate it on demand.
@@ -1781,19 +2639,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 
+@MainActor
+private protocol MotionTrackingSurface: AnyObject {
+    func refreshMotionMonitorDemand()
+}
+
 final class IslandPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    // AppKit can leave the hosting view attached when its panel is ordered
+    // out. Notify it at our ordering boundary rather than waiting for detach.
+    private func refreshMotionMonitorDemand() {
+        (contentView as? any MotionTrackingSurface)?.refreshMotionMonitorDemand()
+    }
+    override func orderFrontRegardless() {
+        super.orderFrontRegardless()
+        refreshMotionMonitorDemand()
+    }
+    override func orderFront(_ sender: Any?) {
+        super.orderFront(sender)
+        refreshMotionMonitorDemand()
+    }
+    override func makeKeyAndOrderFront(_ sender: Any?) {
+        super.makeKeyAndOrderFront(sender)
+        refreshMotionMonitorDemand()
+    }
+    override func orderOut(_ sender: Any?) {
+        super.orderOut(sender)
+        refreshMotionMonitorDemand()
+    }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         // Layout already bounds the panel to its display. AppKit's usable-area
         // constraint must not move this borderless overlay below the menu bar.
         frameRect
     }
 }
-final class TrackingHost<Content: View>: NSHostingView<Content> {
+struct IslandMotionMonitorRegistration {
+    var local: (NSEvent.EventTypeMask, @escaping (NSEvent) -> NSEvent?) -> Any?
+    var global: (NSEvent.EventTypeMask, @escaping (NSEvent) -> Void) -> Any?
+    var remove: (Any) -> Void
+
+    static let appKit = Self(
+        local: { NSEvent.addLocalMonitorForEvents(matching: $0, handler: $1) },
+        global: { NSEvent.addGlobalMonitorForEvents(matching: $0, handler: $1) },
+        remove: { NSEvent.removeMonitor($0) })
+}
+
+final class TrackingHost<Content: View>: NSHostingView<Content>, MotionTrackingSurface {
     var area: NSTrackingArea?
     var onHover: ((Bool) -> Void)?
     var onPointerMove: ((CGPoint) -> Void)?
+    var onPhysicalMovementInsideWindow: (() -> Void)?
     var pointerLocation: () -> CGPoint = { NSEvent.mouseLocation }
     var pointerButtons: () -> Int = { NSEvent.pressedMouseButtons }
     var allowsHoverDuringDrag = false
@@ -1805,10 +2701,14 @@ final class TrackingHost<Content: View>: NSHostingView<Content> {
     }
     private var pointerIsInside = false
     var hiddenInteractionFrame: CGRect?
-    var tracksHiddenHover = false
+    var tracksHiddenHover = false {
+        didSet { if oldValue != tracksHiddenHover { refreshMotionMonitorDemand() } }
+    }
     private var requiresReentry = false
     private var localMotionMonitor: Any?
     private var globalMotionMonitor: Any?
+    private var motionVisibilityObservation: NSObjectProtocol?
+    var motionMonitorRegistration = IslandMotionMonitorRegistration.appKit
 
     func updateInteraction(frame: CGRect, shape: IslandSilhouette, preservingHover: Bool) {
         if !preservingHover {
@@ -1827,30 +2727,58 @@ final class TrackingHost<Content: View>: NSHostingView<Content> {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil, localMotionMonitor == nil {
-            // Both monitors are needed for our own and other apps' windows.
-            // Dragging another window through the notch must cancel opening.
-            let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-            localMotionMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+        if let motionVisibilityObservation {
+            NotificationCenter.default.removeObserver(motionVisibilityObservation)
+            self.motionVisibilityObservation = nil
+        }
+        if let window {
+            motionVisibilityObservation = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.refreshMotionMonitorDemand() }
+            }
+        }
+        refreshMotionMonitorDemand()
+    }
+
+    func refreshMotionMonitorDemand() {
+        guard let window, window.isVisible || tracksHiddenHover else {
+            if localMotionMonitor != nil || globalMotionMonitor != nil {
+                removeMotionMonitors()
+                synchronizeHover()
+            }
+            return
+        }
+        // Both monitors are needed for our own and other apps' windows.
+        // Dragging another window through the notch must cancel opening.
+        let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        if localMotionMonitor == nil {
+            localMotionMonitor = motionMonitorRegistration.local(events) { [weak self] event in
                 self?.synchronizeHover(motion: event)
                 return event
             }
-            globalMotionMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] event in
+        }
+        if globalMotionMonitor == nil {
+            globalMotionMonitor = motionMonitorRegistration.global(events) { [weak self] event in
                 self?.synchronizeHover(motion: event)
             }
-        } else if window == nil { removeMotionMonitors() }
+        }
     }
+
     private func removeMotionMonitors() {
-        if let localMotionMonitor { NSEvent.removeMonitor(localMotionMonitor) }
-        if let globalMotionMonitor { NSEvent.removeMonitor(globalMotionMonitor) }
+        if let localMotionMonitor { motionMonitorRegistration.remove(localMotionMonitor) }
+        if let globalMotionMonitor { motionMonitorRegistration.remove(globalMotionMonitor) }
         localMotionMonitor = nil
         globalMotionMonitor = nil
         lastMotionTime = nil
     }
+
     deinit {
-        if let localMotionMonitor { NSEvent.removeMonitor(localMotionMonitor) }
-        if let globalMotionMonitor { NSEvent.removeMonitor(globalMotionMonitor) }
+        if let localMotionMonitor { motionMonitorRegistration.remove(localMotionMonitor) }
+        if let globalMotionMonitor { motionMonitorRegistration.remove(globalMotionMonitor) }
+        if let motionVisibilityObservation { NotificationCenter.default.removeObserver(motionVisibilityObservation) }
     }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let area { removeTrackingArea(area) }
@@ -1903,7 +2831,14 @@ final class TrackingHost<Content: View>: NSHostingView<Content> {
             if !inside { retainedHoverRegion = nil }
             onHover?(inside)
         }
-        if inside, moved { onPointerMove?(location) }
+        if inside, moved {
+            onPointerMove?(location)
+            if let event = motion,
+               [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged].contains(event.type),
+               let window, window.isVisible, contains(location, frame: window.frame, shape: interactionShape) {
+                onPhysicalMovementInsideWindow?()
+            }
+        }
     }
     override func mouseMoved(with event: NSEvent) { synchronizeHover(motion: event) }
     override func mouseEntered(with event: NSEvent) { synchronizeHover() }

@@ -107,3 +107,77 @@ struct AttentionQueue {
              rex: group == .application(.rex) ? rex : [])
     }
 }
+
+struct AttentionItem: Identifiable {
+    struct ID: Hashable {
+        let sessionID: String
+        let requestID: String?
+    }
+    let source: AttentionSessionItem
+    var session: AgentSession { source.session }
+    let request: AgentInteraction?
+    var expired: CodexInteraction?
+    var id: ID { ID(sessionID: session.id, requestID: request?.id ?? expired?.id) }
+    var status: AgentStatus {
+        guard let request else { return session.status }
+        return request.isApproval ? .approval : .waiting
+    }
+    var priority: Int { request != nil ? 0 : status == .failed ? 2 : 1 }
+}
+
+extension AgentSession {
+    var needsAttention: Bool {
+        [.approval, .waiting, .failed].contains(status) && lastEventID?.hasPrefix("interaction-submitted:") != true
+    }
+}
+
+@MainActor extension AppModel {
+    func expiredQuestions(for session: AgentSession) -> [CodexInteraction] {
+        guard pending[session.id] == nil, let thread = configuredThread(session) else { return [] }
+        let now = ProcessInfo.processInfo.systemUptime
+        return thread.requests.filter { !$0.isApproval && $0.expiresAt <= now }
+    }
+
+    var attentionItems: [AttentionItem] { attentionItems(in: visibleAttentionQueue) }
+
+    func attentionItems(in queue: AttentionQueue) -> [AttentionItem] {
+        let now = ProcessInfo.processInfo.systemUptime
+        return (queue.requests + queue.errors).flatMap { source -> [AttentionItem] in
+            let session = source.session
+            let requests = interactions(for: session.id).filter { $0.expiresAt > now }
+            let expired = expiredQuestions(for: session)
+            if requests.isEmpty && expired.isEmpty { return [.init(source: source, request: nil)] }
+            return requests.map { .init(source: source, request: $0) } +
+                expired.map { .init(source: source, request: nil, expired: $0) }
+        }.sorted { a, b in
+            if a.priority != b.priority { return a.priority < b.priority }
+            if let x = a.request, let y = b.request, x.expiresAt != y.expiresAt {
+                return x.expiresAt < y.expiresAt
+            }
+            // Keep the fork's wait order and each provider's question order.
+            return false
+        }
+    }
+
+    func selectAttention(_ id: AttentionItem.ID) {
+        guard attentionItems.contains(where: { $0.id == id }) else { return }
+        selectedAttention = id
+        selectSession(id.sessionID)
+    }
+
+    // Kept only for active requests in this process. Secret fields live only
+    // in the editor, and never travel between cards or survive dismissal.
+    func rememberDraft(_ answers: [String: String], for request: AgentInteraction) {
+        guard interactions(for: request.sessionID).contains(request),
+              request.expiresAt > ProcessInfo.processInfo.systemUptime else { return }
+        let keys = Set(request.questions.filter { !$0.secret }.map(\.id))
+        let values = answers.filter { keys.contains($0.key) && !$0.value.isEmpty && $0.value.utf8.count <= 12000 }
+        interactionDrafts[request.id] = values.isEmpty ? nil : values
+    }
+
+    func pruneDrafts() {
+        guard !interactionDrafts.isEmpty else { return }
+        let active = Set(pending.values.map(\.token) + codexInteractions.values.flatMap { $0.map(\.id) })
+        interactionDrafts = interactionDrafts.filter { active.contains($0.key) }
+    }
+}

@@ -1,8 +1,101 @@
 import Foundation
 import XCTest
+import SINotchCore
 @testable import SINotch
 
 final class CodexSessionObserverTests: XCTestCase {
+    func testDuplicateReceiptBeforeToolOutputDoesNotReopenQuestion() throws {
+        let (root, file) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try append(metadata(), to: file)
+        try append(record("event_msg", ["type": "task_started", "turn_id": turnID]), to: file)
+        try append(record("response_item", ["type": "function_call", "name": "request_user_input_async", "call_id": "old"]), to: file)
+        var scanner = CodexRolloutScanner(sessionsRoot: root, includeContent: true)
+        _ = scanner.poll()
+        let reply = #"<send_user_message_question_reply>[{"questionItemId":"[\"request_user_input_async\",\"old\",0]","question":"Q","answer":"private"}]</send_user_message_question_reply>"#
+        try append(record("response_item", ["type": "message", "role": "user",
+            "content": [["type": "input_text", "text": reply]]]), to: file)
+        try append(record("event_msg", ["type": "user_message", "message": reply]), to: file)
+        XCTAssertTrue(scanner.poll().isEmpty)
+        try append(record("response_item", ["type": "function_call_output", "call_id": "old", "output": #"{"accepted":true}"#]), to: file)
+        _ = scanner.poll()
+        XCTAssertTrue(try XCTUnwrap(scanner.localHints().first).questions.isEmpty)
+
+        try append(record("response_item", ["type": "function_call", "name": "request_user_input_async", "call_id": "new"]), to: file)
+        try append(record("response_item", ["type": "function_call_output", "call_id": "new", "output": #"{"accepted":true}"#]), to: file)
+        try append(record("event_msg", ["type": "user_message", "message": reply]), to: file)
+        try append(record("response_item", ["type": "message", "role": "assistant", "phase": "commentary",
+            "content": [["type": "output_text", "text": "Checking"]]]), to: file)
+        _ = scanner.poll()
+        XCTAssertEqual(try XCTUnwrap(scanner.localHints().first).questions.keys.sorted(), ["new"])
+    }
+
+    func testEventOnlyReplyRetiresQuestionOnNextCommand() throws {
+        let (root, file) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try append(metadata(), to: file)
+        try append(record("event_msg", ["type": "task_started", "turn_id": turnID]), to: file)
+        try append(record("response_item", ["type": "function_call", "name": "request_user_input_async", "call_id": "ask"]), to: file)
+        try append(record("response_item", ["type": "function_call_output", "call_id": "ask", "output": #"{"accepted":true}"#]), to: file)
+        try append(record("event_msg", ["type": "user_message", "message": "Continue"]), to: file)
+        var scanner = CodexRolloutScanner(sessionsRoot: root, includeContent: true)
+        _ = scanner.poll()
+        XCTAssertNotNil(try XCTUnwrap(scanner.localHints().first).questions["ask"])
+        try append(record("response_item", ["type": "function_call", "name": "exec_command", "call_id": "next"]), to: file)
+        _ = scanner.poll()
+        XCTAssertTrue(try XCTUnwrap(scanner.localHints().first).questions.isEmpty)
+    }
+
+    func testEventOnlyReceiptsRetireOnlyAnsweredQuestionIndices() throws {
+        let (root, file) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try append(metadata(), to: file)
+        try append(record("event_msg", ["type": "task_started", "turn_id": turnID]), to: file)
+        try append(record("response_item", ["type": "function_call", "name": "request_user_input_async", "call_id": "pair",
+            "arguments": #"{"questions":[{"question":"First"},{"question":"Second"}]}"#]), to: file)
+        try append(record("response_item", ["type": "function_call_output", "call_id": "pair", "output": #"{"accepted":true}"#]), to: file)
+        var scanner = CodexRolloutScanner(sessionsRoot: root, includeContent: true)
+        _ = scanner.poll()
+        for index in [0, 0, 1] {
+            let reply = #"<send_user_message_question_reply>[{"questionItemId":"[\"request_user_input_async\",\"pair\",\#(index)]","question":"Q","answer":"private"}]</send_user_message_question_reply>"#
+            try append(record("event_msg", ["type": "user_message", "message": reply]), to: file)
+            XCTAssertTrue(scanner.poll().isEmpty)
+            let hint = try XCTUnwrap(scanner.localHints().first)
+            XCTAssertEqual(hint.questions.keys.sorted(), index == 0 ? ["pair"] : [])
+            XCTAssertEqual(hint.partialAnswers, index == 0 ? [#"["request_user_input_async","pair",0]"#] : [])
+        }
+    }
+
+    func testAcceptedAsyncCallPersistsThroughToolsUntilItsOwnReply() throws {
+        let (root, file) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try append(metadata(), to: file)
+        var scanner = CodexRolloutScanner(sessionsRoot: root, includeContent: true)
+        _ = scanner.poll()
+        scanner.bindLocalTurns([sessionID: .init(id: sessionID, turn: turnID, model: nil, effort: "max",
+            title: nil, path: nil, requests: [], attention: nil, attentionID: nil)])
+        for id in ["one", "two", "rejected"] {
+            try append(record("response_item", ["type": "function_call", "name": "request_user_input_async", "call_id": id]), to: file)
+            try append(record("response_item", ["type": "function_call_output", "call_id": id,
+                "output": id == "rejected" ? #"{"accepted":false}"# : #"{"accepted":true}"#]), to: file)
+        }
+        try append(record("response_item", ["type": "function_call", "name": "exec", "call_id": "other"]), to: file)
+        _ = scanner.poll()
+        let hint = try XCTUnwrap(scanner.localHints().first)
+        XCTAssertEqual(Set(hint.questions.keys), ["one", "two"])
+        let fallback = try XCTUnwrap(CodexLocalSessions.observedQuestion(hint, previous: nil))
+        XCTAssertEqual(fallback.attention, .waiting)
+        XCTAssertTrue(fallback.requests.isEmpty)
+        let reply = #"<send_user_message_question_reply>[{"questionItemId":"[\"request_user_input_async\",\"one\",0]","question":"Q","answer":"private"}]</send_user_message_question_reply>"#
+        try append(record("response_item", ["type": "message", "role": "user", "content": [["type": "input_text", "text": reply]]]), to: file)
+        try append(record("event_msg", ["type": "user_message", "message": reply]), to: file)
+        XCTAssertTrue(scanner.poll().isEmpty)
+        XCTAssertEqual(try XCTUnwrap(scanner.localHints().first).questions.keys.sorted(), ["two"])
+        try append(record("event_msg", ["type": "task_complete", "turn_id": turnID]), to: file)
+        XCTAssertEqual(scanner.poll().first?.event.kind, .completed)
+        XCTAssertTrue(scanner.localHints().isEmpty)
+    }
+
     func testBootstrapCancellationClosesHistoryWithoutReportingSuccess() throws {
         let (root, file) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -142,6 +235,40 @@ final class CodexSessionObserverTests: XCTestCase {
         XCTAssertTrue(scanner.poll(now: now).isEmpty)
     }
 
+    @MainActor
+    func testNewRolloutDiscoveredWithFirstTurnPlaysSessionStartExactlyOnce() throws {
+        let (root, file) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date()
+        var scanner = CodexRolloutScanner(sessionsRoot: root, includeContent: true)
+        XCTAssertTrue(scanner.poll(now: now.addingTimeInterval(-2)).isEmpty)
+        try append(metadata("vscode"), to: file)
+        try append(record("event_msg", ["type": "task_started", "turn_id": turnID], at: now), to: file)
+
+        let suite = "si-notch.sound-new-rollout." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "sound")
+        defaults.set(false, forKey: "soundWorking")
+        var played: [Data] = []
+        let player = EventSoundPlayer(defaults: defaults, output: { data, _ in played.append(data); return true })
+        let model = AppModel(defaults: defaults, soundPlayer: player)
+        defer { model.shutdown() }
+
+        let observation = try XCTUnwrap(scanner.poll(now: now, changedPaths: [file]).first)
+        model.receiveCodexObservation(observation.event, bootstrap: observation.isBootstrap)
+        let start = try XCTUnwrap(EventSoundPlayer.wavData(for: .sessionStart))
+        XCTAssertEqual(played, [start])
+        model.receiveCodexObservation(observation.event, bootstrap: observation.isBootstrap)
+        let hook = AgentEvent(sessionID: sessionID, provider: "codex", kind: .working,
+                              timestamp: now.addingTimeInterval(1), id: "codex-hook-fixture")
+        model.receive(try JSONEncoder().encode(hook)) { _ in }
+        XCTAssertEqual(played, [start])
+
+        var restarted = CodexRolloutScanner(sessionsRoot: root, includeContent: true)
+        XCTAssertTrue(try XCTUnwrap(restarted.poll(now: now).first).isBootstrap)
+    }
+
     func testCompletedHistoryIsNotReplayed() throws {
         let (root, file) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -164,6 +291,91 @@ final class CodexSessionObserverTests: XCTestCase {
         XCTAssertEqual(scanner.poll().map(\.event.sessionID), [sessionID])
         try append(record("event_msg", ["type": "task_complete", "turn_id": turnID]), to: file)
         XCTAssertEqual(scanner.poll().map(\.event.kind), [.completed])
+    }
+
+    func testResumedRolloutRecoversEffortAndQuestionWithoutFileNotification() throws {
+        let (root, file) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date(), old = now.addingTimeInterval(-3600)
+        try append(metadata(), to: file)
+        try append(record("event_msg", ["type": "task_started", "turn_id": UUID().uuidString], at: old), to: file)
+        try append(record("turn_context", ["effort": "ultra"], at: old), to: file)
+        try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: file.path)
+        var scanner = CodexRolloutScanner(sessionsRoot: root, includeContent: true)
+        _ = scanner.poll(now: old)
+        _ = scanner.poll(now: now.addingTimeInterval(-65), changedPaths: [])
+        XCTAssertTrue(scanner.localHints().isEmpty)
+        try append(record("event_msg", ["type": "task_started", "turn_id": turnID], at: now), to: file)
+        try append(record("turn_context", ["turn_id": turnID, "effort": "xhigh"], at: now), to: file)
+        try append(record("response_item", ["type": "function_call", "name": "request_user_input_async", "call_id": "ask"], at: now), to: file)
+        try append(record("response_item", ["type": "function_call_output", "call_id": "ask", "output": #"{"accepted":true}"#], at: now), to: file)
+        let events = scanner.poll(now: now, changedPaths: [])
+        XCTAssertEqual(events.last?.event.reasoningEffort, "xhigh")
+        let recovered = try XCTUnwrap(scanner.localHints(now: now).first)
+        XCTAssertEqual(recovered.turnID, turnID)
+        XCTAssertEqual(Array(recovered.questions.keys), ["ask"])
+        XCTAssertTrue(scanner.poll(now: now.addingTimeInterval(1), changedPaths: []).isEmpty)
+    }
+
+    func testNewTurnCannotInheritPreviousEffortWhileMetadataIsDelayed() throws {
+        let (root, file) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let old = UUID().uuidString
+        try append(metadata(), to: file)
+        try append(record("event_msg", ["type": "task_started", "turn_id": old]), to: file)
+        try append(record("turn_context", ["turn_id": old, "effort": "ultra"]), to: file)
+        var scanner = CodexRolloutScanner(sessionsRoot: root)
+        var store = SessionStore()
+        for item in scanner.poll() { store.apply(item.event) }
+        XCTAssertEqual(store.sessions[sessionID]?.reasoningEffort, "ultra")
+        try append(record("event_msg", ["type": "task_started", "turn_id": turnID]), to: file)
+        try append(record("turn_context", ["turn_id": old, "effort": "ultra"]), to: file)
+        for item in scanner.poll() { store.apply(item.event) }
+        XCTAssertEqual(store.sessions[sessionID]?.turnID, turnID)
+        XCTAssertNil(store.sessions[sessionID]?.reasoningEffort)
+        try append(record("turn_context", ["turn_id": turnID, "effort": "xhigh"]), to: file)
+        for item in scanner.poll() { store.apply(item.event) }
+        XCTAssertEqual(store.sessions[sessionID]?.reasoningEffort, "xhigh")
+    }
+
+    func testHookWakesOnlyVerifiedRolloutsBeforePeriodicDiscovery() throws {
+        let (root, file) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var scanner = CodexRolloutScanner(sessionsRoot: root, includeContent: true)
+        let now = Date()
+        try append(metadata(), to: file)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-3600)], ofItemAtPath: file.path)
+        XCTAssertTrue(scanner.poll(now: now.addingTimeInterval(-3)).isEmpty)
+        try append(record("event_msg", ["type": "task_started", "turn_id": turnID], at: now), to: file)
+        let other = file.deletingLastPathComponent().appendingPathComponent("rollout-background.jsonl")
+        try append(record("session_meta", ["id": UUID().uuidString, "source": ["subagent": "other"]]), to: other)
+        try append(record("event_msg", ["type": "task_started", "turn_id": turnID], at: now), to: other)
+        XCTAssertTrue(scanner.poll(now: now, changedPaths: []).isEmpty)
+        scanner.markHookObserved(sessionID: sessionID)
+        XCTAssertEqual(scanner.poll(now: now, changedPaths: []).map(\.event.sessionID), [sessionID])
+        XCTAssertEqual(scanner.localHints(now: now).map(\.sessionID), [sessionID])
+    }
+
+    func testLargeAppendPreservesActiveTurnMetadataAndPendingQuestion() throws {
+        let (root, file) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try append(metadata(), to: file)
+        try append(record("event_msg", ["type": "task_started", "turn_id": turnID]), to: file)
+        try append(record("turn_context", ["turn_id": turnID, "effort": "xhigh"]), to: file)
+        try append(record("response_item", ["type": "function_call", "name": "request_user_input_async", "call_id": "ask"]), to: file)
+        try append(record("response_item", ["type": "function_call_output", "call_id": "ask", "output": #"{"accepted":true}"#]), to: file)
+        var scanner = CodexRolloutScanner(sessionsRoot: root, includeContent: true)
+        _ = scanner.poll()
+        try append(Data(repeating: 120, count: 5 * 1024 * 1024) + Data([10]), to: file)
+        try append(record("response_item", ["type": "function_call", "name": "exec", "call_id": "tool"]), to: file)
+        let observations = (0..<3).flatMap { _ in scanner.poll(changedPaths: []) }
+        XCTAssertEqual(observations.last?.event.reasoningEffort, "xhigh")
+        let hint = try XCTUnwrap(scanner.localHints().first)
+        XCTAssertEqual(hint.turnID, turnID)
+        XCTAssertEqual(Array(hint.questions.keys), ["ask"])
+        try append(record("event_msg", ["type": "task_complete", "turn_id": turnID]), to: file)
+        XCTAssertEqual(scanner.poll(changedPaths: []).map(\.event.kind), [.completed])
+        XCTAssertTrue(scanner.localHints().isEmpty)
     }
 
     func testParallelSessionsDoNotLoseLeastRecentlyModifiedTurn() throws {
@@ -262,6 +474,39 @@ final class CodexSessionObserverTests: XCTestCase {
         XCTAssertEqual(scanner.poll().first?.event.isWorkSession, true)
         XCTAssertNil(CodexSessionOrigin.isWork(originator: "my_work_integration"))
         XCTAssertEqual(CodexSessionOrigin.isWork(originator: "Codex Desktop"), false)
+    }
+
+    func testBootstrapInsideOversizedLineDiscardsItsSuffixOnNextPoll() throws {
+        let (root, file) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try append(metadata(), to: file)
+        try append(Data(repeating: 120, count: 4 * 1024 * 1024 + 1), to: file)
+        var scanner = CodexRolloutScanner(sessionsRoot: root)
+        XCTAssertTrue(scanner.poll().isEmpty)
+        // Valid JSON on its own, but still part of the unterminated record.
+        try append(record("event_msg", ["type": "task_started", "turn_id": UUID().uuidString]), to: file)
+        try append(record("event_msg", ["type": "task_started", "turn_id": turnID]), to: file)
+        XCTAssertEqual(scanner.poll().map(\.event.turnID), [turnID])
+    }
+
+    func testOversizedSplitLineDoesNotConsumeFollowingPartialRecord() throws {
+        let (root, file) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try append(metadata(), to: file)
+        try append(record("event_msg", ["type": "task_started", "turn_id": turnID]), to: file)
+        var scanner = CodexRolloutScanner(sessionsRoot: root)
+        XCTAssertEqual(scanner.poll().map(\.event.kind), [.working])
+        for count in [240 * 1024, 32 * 1024, 32 * 1024] {
+            try append(Data(repeating: 120, count: count), to: file)
+            XCTAssertTrue(scanner.poll().isEmpty)
+        }
+        let done = try record("event_msg", ["type": "task_complete", "turn_id": turnID])
+        try append(done, to: file) // Suffix of the discarded line.
+        try append(Data(done.prefix(30)), to: file)
+        XCTAssertTrue(scanner.poll().isEmpty)
+        try append(Data(done.dropFirst(30)), to: file)
+        XCTAssertEqual(scanner.poll().map(\.event.kind), [.completed])
+        XCTAssertTrue(scanner.poll().isEmpty)
     }
 
     func testIncrementalToolsAndPartialCompletion() throws {

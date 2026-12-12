@@ -41,6 +41,8 @@ final class CodexDesktopStateTests: XCTestCase {
         XCTAssertEqual(event.firstPrompt, "Show session context")
         XCTAssertEqual(event.message, "Checking the event stream")
         XCTAssertEqual(event.toolName, "terminal")
+        XCTAssertEqual(event.toolCommand, "swift test")
+        XCTAssertEqual(try AgentEvent.parse(data: JSONEncoder().encode(event)).toolCommand, "swift test")
         XCTAssertEqual(event.modelName, "test-model")
         XCTAssertEqual(event.kind, .working)
         XCTAssertEqual(event.turnID, "01a1496d-a1d8-7629-abb4-f8a799d63039")
@@ -171,6 +173,23 @@ final class CodexDesktopStateTests: XCTestCase {
         apply(items + [analysis, ["type": "agentMessage", "id": "continuation", "text": "Continuing", "phase": "commentary"],
                        ["type": "agentMessage", "id": "new-question", "questions": [[:]]]], revision: 4)
         XCTAssertNotNil(state.event(sessionID: id)?.attentionRequestID)
+    }
+
+    func testNewToolAfterOutsideReplyClearsAttentionBeforeCommentary() throws {
+        let question: [String: Any] = ["type": "agentMessage", "id": "ask", "questions": [[:]]]
+        let user: [String: Any] = ["type": "userMessage", "content": [["type": "text", "text": "Yes"]]]
+        let command: [String: Any] = ["type": "commandExecution", "id": "new", "status": "inProgress"]
+        var state = CodexDesktopState()
+        XCTAssertTrue(state.apply(["type": "snapshot", "revision": 1, "conversationState": [
+            "id": id, "threadRuntimeStatus": ["type": "active", "activeFlags": []],
+            "turns": [["turnId": id, "status": "inProgress", "items": [question, user, ["type": "reasoning"]]]]]]))
+        XCTAssertEqual(state.event(sessionID: id)?.kind, .waiting)
+        XCTAssertTrue(state.apply(["type": "patches", "baseRevision": 1, "revision": 2, "patches": [
+            ["op": "add", "path": ["turns", 0, "items", 3], "value": command]]]))
+        let event = try XCTUnwrap(state.event(sessionID: id))
+        XCTAssertNil(event.attentionRequestID)
+        XCTAssertEqual(event.kind, .working)
+        XCTAssertEqual(event.toolName, "terminal")
     }
 
     func testDeltasKeepIndicesButNeverRetainToolOutput() throws {
